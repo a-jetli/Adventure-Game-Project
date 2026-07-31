@@ -1,6 +1,79 @@
 import random
-from .engine import EngineState
-from .schema import EnemyDescriptor
+from dataclasses import dataclass, field
+
+from .engine import EngineState, StatusEffect
+from .schema import ActionAdjudication, EnemyDescriptor
+
+
+# A fight is capped at this many bodies. Nothing stops the narrator asking for a dozen
+# thugs, and a dozen thugs is a wall of text and a slog, not a fight.
+MAX_ENEMIES = 6
+
+DIFFICULTIES = ["trivial", "easy", "medium", "hard", "deadly"]
+
+# ── the three dials (first-pass values, meant to be tuned by playing) ─────────
+# Chance to get away, from the hardest thing still standing. Fleeing a rat should be
+# nearly free; fleeing something deadly should be a real gamble you might not take.
+_FLEE_BASE = {"trivial": 90, "easy": 80, "medium": 65, "hard": 50, "deadly": 35}
+
+# Chance PER ROUND that a losing enemy breaks. These look tiny because they compound:
+# an enemy sits below the threshold for several rounds while you finish it, so the odds
+# over a whole fight are far higher than the per-round number. Measured cumulative rate
+# across winnable 1v1 fights: trivial ~30%, easy ~15%, medium ~8%, hard ~4%, deadly ~1%.
+# A rout should be a moment you remember, not how fights usually end. Retune here, then
+# re-measure the cumulative rate rather than trusting these at face value.
+_MORALE_BREAK = {"trivial": 15, "easy": 8, "medium": 4, "hard": 2, "deadly": 1}
+
+# What an enemy does with its round. Dangerous things wind up more, and a deadly enemy
+# telegraphing a heavy is the fight's best decision point.
+_INTENT_WEIGHTS = {
+    "trivial": {"attack": 80, "guard": 15, "wind_up": 5},
+    "easy":    {"attack": 80, "guard": 15, "wind_up": 5},
+    "medium":  {"attack": 70, "guard": 15, "wind_up": 15},
+    "hard":    {"attack": 60, "guard": 15, "wind_up": 25},
+    "deadly":  {"attack": 55, "guard": 15, "wind_up": 30},
+}
+
+
+@dataclass
+class Enemy:
+    """One body in the fight. `intent` is what it will do in THIS round's enemy phase.
+    It locks at the top of the round and is always honored, because a telegraph the
+    player can't trust is worse than no telegraph at all. `status` is how it left the
+    fight."""
+    id: str
+    name: str
+    hp: int
+    max_hp: int
+    armor: int
+    damage_range: int
+    difficulty: str = "medium"
+    intent: str = "attack"      # attack | guard | wind_up
+    status: str = ""            # "" (fighting) | down | fled | surrendered
+    effects: list = field(default_factory=list)   # StatusEffect, from adjudicated actions
+
+    @property
+    def fighting(self) -> bool:
+        return self.hp > 0 and not self.status
+
+    @property
+    def stunned(self) -> bool:
+        return any(e.kind == "stun" for e in self.effects)
+
+    @property
+    def weakened(self) -> int:
+        return sum(e.amount for e in self.effects if e.kind == "weaken")
+
+    def tick_effects(self) -> int:
+        """Age this enemy's effects a round, drop the expired, return HP lost to
+        damage-over-time. Mirrors EngineState.tick_effects; same rules both ways."""
+        bleed = sum(e.amount for e in self.effects if e.kind == "dot")
+        if bleed:
+            self.hp = max(0, self.hp - bleed)
+        for e in self.effects:
+            e.rounds_left -= 1
+        self.effects = [e for e in self.effects if e.rounds_left > 0]
+        return bleed
 
 
 # ── combat prose: vary the lines and scale them to how hard a blow landed ──────
@@ -33,12 +106,178 @@ _PLAYER_MISS = ["{name} slips aside and you come up short.", "You miss {name} cl
 _ENEMY_MISS = ["{name} comes at you and misses.", "You ride {name}'s hit and it glances off.", "{name} swings on you wide."]
 _KILL = ["{name} drops and stays down.", "{name} folds and doesn't rise.", "{name} goes down hard."]
 
+# The telegraph. These are the most important lines in the file: they are the player's
+# only warning, and the engine has already committed to honoring them.
+_WIND_UP = [
+    "{name} hauls back for something big.",
+    "{name} plants their feet and winds up. This one will hurt.",
+    "{name} draws back slow, loading up everything they have.",
+]
+_GUARD_UP = ["{name} sets up behind a guard.", "{name} covers up and waits you out."]
+_GUARDED = ["{name} takes it on a raised guard", "{name} turns most of it aside"]
+_BRACE = ["You set your feet and cover up.", "You tuck in and take the angle.", "You brace for it."]
+_SURRENDER = [
+    "{name} throws down and puts both hands up.",
+    "{name} drops to their knees, done with it.",
+    "{name} gives it up. Hands open, no fight left.",
+]
+_ENEMY_FLEES = ["{name} breaks and runs.", "{name} turns and bolts.", "{name} has had enough and goes."]
+_ROUT = [
+    "Nothing left in front of you that wants to fight.",
+    "The fight goes out of them all at once, and then they're gone.",
+]
+
 
 def _line(pool, name: str) -> str:
     return random.choice(pool).format(name=name)
 
+
+# ── the dials, applied ────────────────────────────────────────────────────────
+
+def _rank(difficulty: str) -> int:
+    """Index into DIFFICULTIES, tolerating anything unexpected as 'medium'."""
+    try:
+        return DIFFICULTIES.index(difficulty)
+    except ValueError:
+        return 2
+
+
+def flee_odds(alive: list[Enemy]) -> int:
+    """Percent chance to get away, from the hardest thing still standing, minus a
+    little for every extra body that could cut you off."""
+    if not alive:
+        return 95
+    hardest = DIFFICULTIES[max(_rank(e.difficulty) for e in alive)]
+    return max(10, min(95, _FLEE_BASE[hardest] - 5 * (len(alive) - 1)))
+
+
+def _pick_intent(e: Enemy) -> str:
+    w = _INTENT_WEIGHTS.get(e.difficulty, _INTENT_WEIGHTS["medium"])
+    return random.choices(list(w), weights=list(w.values()))[0]
+
+
+def _breaks(e: Enemy, enemies: list[Enemy], round_no: int) -> bool:
+    """Does this enemy's nerve go? Gated hard on purpose: never in the opening round,
+    and never while it's healthy and the fight is even. Losing a fight you were
+    winning to a lucky morale roll is the opposite of fun."""
+    if round_no < 2:
+        return False
+    out = sum(1 for x in enemies if x.status)
+    losing_badly = out * 2 > len(enemies)
+    if not (e.hp < 0.3 * e.max_hp or out * 2 >= len(enemies)):
+        return False
+    chance = _MORALE_BREAK.get(e.difficulty, 4) + (10 if losing_badly else 0)
+    return random.randint(1, 100) <= chance
+
+
+def build_enemies(encounters: list[EnemyDescriptor]) -> list[Enemy]:
+    """Flatten the narrator's groups into individual bodies, capped at MAX_ENEMIES.
+    A group only numbers its members when there's more than one of them, so a lone
+    brute is 'bandit brute', not 'bandit brute 1'."""
+    enemies: list[Enemy] = []
+    for gi, g in enumerate(encounters):
+        base = (g.name or g.enemy_type or "enemy").strip()
+        count = max(1, g.count)
+        for i in range(count):
+            if len(enemies) >= MAX_ENEMIES:
+                return enemies
+            enemies.append(Enemy(
+                id=f"e{gi}-{i}",
+                name=f"{base} {i + 1}" if count > 1 else base,
+                hp=g.hp, max_hp=g.hp, armor=g.armor,
+                damage_range=g.damage_range, difficulty=g.difficulty,
+            ))
+    return enemies
+
+
+_FIZZLE = [
+    "Nothing answers.",
+    "It doesn't take.",
+    "Whatever you reached for, it isn't there.",
+]
+_SPENT = ["You reach for it and find nothing left to spend.",
+          "You've nothing left in you for that today."]
+
+
+def apply_adjudication(state: EngineState, adj: ActionAdjudication, enemies: list,
+                       last_target_id: str | None = None) -> tuple[str, list[str]]:
+    """Turn a judged action into engine facts. Returns (narration, log_entries).
+
+    Every guardrail lives here, not in the prompt, because a prompt is a request and
+    this is a rule:
+      - a capability the character hasn't established CANNOT work, whatever the model
+        said, so the verdict is overridden to a fizzle;
+      - a draining capability with an empty reserve fizzles too;
+      - magnitude and duration come from the engine's tiers, never from the model;
+      - `submit` only lands on an enemy already losing, else it degrades to `weaken`.
+    """
+    log: list[str] = []
+    verdict = adj.verdict
+    level = 0
+
+    # The gate. The model can name any capability it likes; only the fiction's record
+    # decides whether it answers.
+    if adj.capability_used:
+        cap = state.find_capability(adj.capability_used)
+        if cap is None:
+            return _line(_FIZZLE, ""), ["attempted something they haven't learned"]
+        level = cap.level
+        if cap.drains and not state.spend_charge(cap.name):
+            return _line(_SPENT, ""), [f"{cap.name}: nothing left to spend"]
+
+    if verdict == "fizzles":
+        return (adj.narration or _line(_FIZZLE, "")), ["a freeform action fizzled"]
+
+    target = next((e for e in enemies if e.id == adj.target_id and e.fighting), None)
+    if target is None:
+        target = next((e for e in enemies if e.id == last_target_id and e.fighting), None)
+    if target is None:
+        target = next((e for e in enemies if e.fighting), None)
+
+    magnitude = state.adjudicated_magnitude(adj.intensity, verdict, level)
+    rounds = state.ADJ_ROUNDS.get(adj.intensity, 2)
+    label = (adj.effect_label or "").strip()
+
+    # A backfire turns the whole thing around on the player. Same numbers, new victim.
+    if verdict == "backfires":
+        if magnitude:
+            state.hp = max(0, state.hp - magnitude)
+        if adj.effect_kind in ("dot", "stun", "weaken"):
+            state.add_effect(adj.effect_kind, max(1, magnitude // 2), rounds, label)
+        log.append(f"a freeform action backfired for {magnitude}")
+        return (adj.narration or "It turns on you."), log
+
+    if target is None:
+        return (adj.narration or _line(_FIZZLE, "")), ["a freeform action hit nothing"]
+
+    if magnitude:
+        target.hp = max(0, target.hp - magnitude)
+        log.append(f"{target.name} took {magnitude} from a freeform action")
+
+    kind = adj.effect_kind
+    if kind == "submit":
+        # Talk-down / intimidate. Only real once they're actually losing; otherwise the
+        # nerve wobbles instead of breaking, so a good line can't end a fresh fight.
+        if target.hp <= state.SUBMIT_HP_FRACTION * target.max_hp:
+            target.status = "surrendered"
+            log.append(f"{target.name} surrendered")
+        else:
+            target.effects.append(StatusEffect("weaken", 2, rounds, label or "shaken"))
+            log.append(f"{target.name} was shaken but held")
+    elif kind in ("dot", "stun", "weaken"):
+        amount = 1 if kind == "stun" else max(1, magnitude // 2)
+        target.effects.append(StatusEffect(kind, amount, rounds, label))
+        log.append(f"{target.name}: {label or kind} ({rounds} rounds)")
+
+    if target.hp <= 0 and not target.status:
+        target.status = "down"
+        log.append(f"{target.name} defeated")
+
+    return (adj.narration or "It lands."), log
+
+
 class CombatInterface:
-    def show_intro(self, enemy_type: str):
+    def show_intro(self):
         pass
 
     def log(self, message: str, animate: bool = False):
@@ -47,118 +286,210 @@ class CombatInterface:
     def on_player_action_complete(self):
         pass
 
-    def choose_action(self, state: EngineState, alive_enemies: list[dict]) -> str:
-        # Returns "attack", "item", "flee"
+    def update(self, state: EngineState, enemies: list[Enemy]):
+        """Redraw the tactical panel: rosters, HP, locked intents."""
         pass
 
-    def choose_target(self, alive_enemies: list[dict]) -> dict:
+    def choose_action(self, state: EngineState, alive: list[Enemy], odds: int) -> str:
+        # Returns "attack", "brace", "act" (the freeform box), "item", or "flee"
+        pass
+
+    def choose_target(self, alive: list[Enemy]) -> Enemy:
         pass
 
     def choose_item(self, state: EngineState) -> int | None:
         # Returns index in state.consumables, or None
         pass
 
+    def get_action_text(self) -> str:
+        """The freeform 'describe what you do' box. "" cancels."""
+        return ""
 
-def run_combat(state: EngineState, encounter: EnemyDescriptor, interface: CombatInterface) -> dict:
-    enemies = []
-    for i in range(encounter.count):
-        enemies.append({
-            "name": f"{encounter.enemy_type} {i+1}" if encounter.count > 1 else encounter.enemy_type,
-            "hp": encounter.hp,
-            "max_hp": encounter.hp,
-            "armor": encounter.armor,
-            "damage_range": encounter.damage_range,
-        })
+    def adjudicate(self, state: EngineState, action_text: str,
+                   enemies: list) -> ActionAdjudication | None:
+        """Judge a described action. THE ONE PLACE COMBAT REACHES THE MODEL. Returns
+        None on failure, which the caller treats as a fizzle so a dead API can never
+        eat the player's round silently."""
+        return None
 
-    combat_log = []
+
+def run_combat(state: EngineState, encounters: list[EnemyDescriptor],
+               interface: CombatInterface) -> dict:
+    """One fight, start to finish, on the calling thread. No LLM, no async: the
+    interface blocks when it needs a decision.
+
+    The round is: lock every enemy's intent and show it → the player acts on that
+    information → the enemy phase honors exactly what was telegraphed → nerve checks.
+    Killing an enemy during the player phase cancels whatever it had planned, which is
+    the whole point of showing the telegraph first."""
+    enemies = build_enemies(encounters or [])
+    combat_log: list[str] = []
+    if not enemies:
+        return {"result": "victory", "log": combat_log, "enemies_defeated": [],
+                "enemies_fled": [], "enemies_surrendered": []}
+
     result = "ongoing"
+    round_no = 0
+    last_target_id: str | None = None
 
-    interface.show_intro(encounter.enemy_type)
+    interface.show_intro()
 
     while result == "ongoing":
-        alive = [e for e in enemies if e["hp"] > 0]
+        alive = [e for e in enemies if e.fighting]
         if not alive:
             result = "victory"
-            combat_log.append("all enemies defeated")
+            break
+        round_no += 1
+
+        # ── telegraph: lock what each enemy will do, then say the dangerous parts
+        # out loud. This is the only warning the player gets, so it must be honored.
+        for e in alive:
+            e.intent = _pick_intent(e)
+        interface.update(state, enemies)
+        for e in alive:
+            if e.intent == "wind_up":
+                interface.log(_line(_WIND_UP, e.name))
+            elif e.intent == "guard":
+                interface.log(_line(_GUARD_UP, e.name))
+
+        odds = flee_odds(alive)
+        braced = False
+
+        # The player's decision. Backing out of the item menu re-asks WITHOUT
+        # re-rolling intents. The round has already been telegraphed, and changing
+        # it under the player because they opened a menu would make the telegraph a
+        # lie. Only a real action ends the decision.
+        acted = False
+        while not acted:
+            acted = True
+            choice = interface.choose_action(state, alive, odds)
+
+            if choice == "attack":
+                # One enemy left? Don't make them confirm what they obviously meant.
+                target = alive[0] if len(alive) == 1 else interface.choose_target(alive)
+                last_target_id = target.id
+                weapon_range = max(1, state.equipped_weapon.damage_range + state.damage_buff)
+                roll = random.randint(1, weapon_range)
+                damage = max(0, roll - target.armor)
+                guarded = target.intent == "guard" and damage > 0
+                if guarded:
+                    damage = max(1, damage // 2)
+                target.hp = max(0, target.hp - damage)
+
+                if damage > 0:
+                    lead = _line(_PLAYER_HIT[_hit_tier(damage, target.max_hp)], target.name)
+                    note = f" {_line(_GUARDED, target.name)}." if guarded else ""
+                    interface.log(f"{lead} for {damage} damage.{note} (rolled {roll} - {target.armor} armor)")
+                else:
+                    interface.log(f"{_line(_PLAYER_MISS, target.name)} (rolled {roll} - {target.armor} armor)")
+
+                if target.hp <= 0:
+                    target.status = "down"
+                    interface.log(_line(_KILL, target.name), animate=True)
+                    combat_log.append(f"{target.name} defeated")
+
+            elif choice == "brace":
+                # Costs you the round. Worth it against a telegraphed heavy, a waste
+                # otherwise. That's the decision.
+                braced = True
+                interface.log(_line(_BRACE, ""))
+
+            elif choice == "act":
+                # The freeform action: the only path here that costs an API call, which
+                # is why the plain buttons above stay instant.
+                text = (interface.get_action_text() or "").strip()
+                if not text:
+                    acted = False
+                    continue
+                adj = interface.adjudicate(state, text, [e for e in enemies if e.fighting])
+                if adj is None:
+                    # A failed call must not silently eat the round.
+                    interface.log("The moment slips away from you.")
+                else:
+                    narration, entries = apply_adjudication(
+                        state, adj, enemies, last_target_id)
+                    interface.log(narration, animate=True)
+                    combat_log.extend(entries)
+                    for e in enemies:
+                        if e.status == "down" and f"{e.name} defeated" in entries:
+                            interface.log(_line(_KILL, e.name), animate=True)
+                        elif e.status == "surrendered" and f"{e.name} surrendered" in entries:
+                            interface.log(_line(_SURRENDER, e.name), animate=True)
+
+            elif choice == "item":
+                if not state.consumables:
+                    interface.log("No consumables to use.")
+                    acted = False
+                    continue
+
+                pick = interface.choose_item(state)
+                if pick is None:
+                    acted = False
+                    continue
+
+                chosen = state.consumables[pick]
+                effect_result = state.apply_consumable_effect(chosen)
+                if effect_result is not None:
+                    interface.log(effect_result)
+                else:
+                    # Narrative-only item used mid-fight. The adjudicator exists now, but
+                    # this path deliberately doesn't call it: items are engine-resolved
+                    # and instant, and anything creative belongs in the freeform box. So
+                    # fall back to its description rather than a dead "no effect".
+                    msg = f"You use {chosen.name}."
+                    if chosen.description:
+                        msg += f" {chosen.description}"
+                    interface.log(msg)
+                state.consumables.remove(chosen)
+                combat_log.append(f"used {chosen.name}")
+
+            elif choice == "flee":
+                if random.randint(1, 100) <= odds:
+                    interface.log(_line([
+                        "You break off and put distance between you.",
+                        "You disengage and fall back before they can close.",
+                        "You turn and go, and they let you.",
+                    ], ""), animate=True)
+                    combat_log.append("player fled")
+                    result = "fled"
+                else:
+                    interface.log(_line([
+                        "You try to break away, but there's no opening yet.",
+                        "You move to run and a blade cuts you off.",
+                        "They press in before you can turn — no way clear.",
+                    ], ""), animate=True)
+
+        if result != "ongoing":
             break
 
-        choice = interface.choose_action(state, alive)
-
-        if choice == "attack":
-            target = interface.choose_target(alive)
-            weapon_range = max(1, state.equipped_weapon.damage_range + state.damage_buff)
-            roll = random.randint(1, weapon_range)
-            damage = max(0, roll - target["armor"])
-            target["hp"] = max(0, target["hp"] - damage)
-
-            if damage > 0:
-                lead = _line(_PLAYER_HIT[_hit_tier(damage, target["max_hp"])], target["name"])
-                interface.log(f"{lead} for {damage} damage. (rolled {roll} - {target['armor']} armor)")
-            else:
-                interface.log(f"{_line(_PLAYER_MISS, target['name'])} (rolled {roll} - {target['armor']} armor)")
-
-            if target["hp"] <= 0:
-                interface.log(_line(_KILL, target["name"]), animate=True)
-                combat_log.append(f"{target['name']} defeated")
-
-        elif choice == "item":
-            if not state.consumables:
-                interface.log("No consumables to use.")
-                continue
-
-            pick = interface.choose_item(state)
-            if pick is None:
-                continue
-
-            chosen = state.consumables[pick]
-            effect_result = state.apply_consumable_effect(chosen)
-            if effect_result is not None:
-                interface.log(effect_result)
-            else:
-                # Narrative-only item used mid-fight: no LLM available here, so
-                # fall back to its description rather than a dead "no effect".
-                msg = f"You use {chosen.name}."
-                if chosen.description:
-                    msg += f" {chosen.description}"
-                interface.log(msg)
-            state.consumables.remove(chosen)
-            combat_log.append(f"used {chosen.name}")
-
-        elif choice == "flee":
-            flee_roll = random.randint(1, 10)
-            if flee_roll >= 4:
-                interface.log(_line([
-                    "You break off and put distance between you.",
-                    "You disengage and fall back before they can close.",
-                    "You turn and go, and they let you.",
-                ], ""), animate=True)
-                combat_log.append("player fled")
-                result = "fled"
-                break
-            else:
-                interface.log(_line([
-                    "You try to break away, but there's no opening yet.",
-                    "You move to run and a blade cuts you off.",
-                    "They press in before you can turn — no way clear.",
-                ], ""), animate=True)
-
+        interface.update(state, enemies)
         interface.on_player_action_complete()
 
-        # enemy turns
+        # ── enemy phase: honor the telegraph exactly.
         if result == "ongoing":
             for e in enemies:
-                if e["hp"] <= 0:
+                if not e.fighting or e.intent == "guard":
+                    continue  # a guarding enemy spent its round covering up
+                if e.stunned:
+                    # A stun is worth a whole round, so it has to be visible or the
+                    # player can't tell their stunt did anything.
+                    interface.log(f"{e.name} is in no shape to act.")
                     continue
-                roll = random.randint(1, e["damage_range"])
+                heavy = e.intent == "wind_up"
+                roll = random.randint(1, e.damage_range) * (2 if heavy else 1)
+                roll = max(1, roll - e.weakened)
                 armor_val = state.equipped_armor.armor_value + state.armor_buff
                 damage = max(0, roll - armor_val)
+                if braced and damage > 0:
+                    damage = max(1, damage // 2)
 
                 if damage > 0:
                     state.hp = max(0, state.hp - damage)
-                    lead = _line(_ENEMY_HIT[_hit_tier(damage, state.max_hp)], e["name"])
-                    interface.log(f"{lead} for {damage} damage. (rolled {roll} - {armor_val} armor)")
+                    lead = _line(_ENEMY_HIT[_hit_tier(damage, state.max_hp)], e.name)
+                    note = " (braced)" if braced else ""
+                    interface.log(f"{lead} for {damage} damage. (rolled {roll} - {armor_val} armor{note})")
                 else:
-                    interface.log(f"{_line(_ENEMY_MISS, e['name'])} (rolled {roll} - {armor_val} armor)")
+                    interface.log(f"{_line(_ENEMY_MISS, e.name)} (rolled {roll} - {armor_val} armor)")
 
                 if state.hp <= 0:
                     interface.log("The blow drops you. The ground comes up, and the noise of the fight goes far away.", animate=True)
@@ -166,21 +497,63 @@ def run_combat(state: EngineState, encounter: EnemyDescriptor, interface: Combat
                     result = "defeat"
                     break
 
-        # check victory
-        if result == "ongoing" and all(e["hp"] <= 0 for e in enemies):
-            interface.log(_line([
-                "The last of them goes down, and the noise drains out of the place.",
-                "It's over. You're still standing, breathing hard.",
-                "Quiet comes back. Nothing left moving but you.",
-            ], ""), animate=True)
-            combat_log.append("all enemies defeated")
-            result = "victory"
+        # ── what's still burning/bleeding on them, and on you. Ticked before the nerve
+        # check so an enemy the fire finishes is dead, not deciding whether to run.
+        if result == "ongoing":
+            for e in enemies:
+                if not e.fighting:
+                    continue
+                bleed = e.tick_effects()
+                if bleed:
+                    interface.log(f"{e.name} takes {bleed} from what's still on them.")
+                if e.hp <= 0:
+                    e.status = "down"
+                    interface.log(_line(_KILL, e.name), animate=True)
+                    combat_log.append(f"{e.name} defeated")
+            bleed = state.tick_effects()
+            if bleed:
+                interface.log(f"You take {bleed} from what's still on you.")
+            if state.hp <= 0:
+                interface.log("It's the wound that finishes it, not the blow. The ground comes up.", animate=True)
+                combat_log.append("player defeated")
+                result = "defeat"
 
-        # one round elapsed; age any active buffs
-        state.tick_buffs()
+        # ── nerve: does anyone still up decide this isn't worth dying for?
+        if result == "ongoing":
+            for e in enemies:
+                if not e.fighting or not _breaks(e, enemies, round_no):
+                    continue
+                if e.hp < 0.15 * e.max_hp:
+                    e.status = "surrendered"
+                    interface.log(_line(_SURRENDER, e.name), animate=True)
+                else:
+                    e.status = "fled"
+                    interface.log(_line(_ENEMY_FLEES, e.name), animate=True)
+                combat_log.append(f"{e.name} {e.status}")
+
+        if result == "ongoing" and not any(e.fighting for e in enemies):
+            # Killed at least one of them? That's a win. Nobody died and they all
+            # broke? That's a rout, a different kind of ending, and the aftermath
+            # should know the difference.
+            if any(e.status == "down" for e in enemies):
+                interface.log(_line([
+                    "The last of them goes down, and the noise drains out of the place.",
+                    "It's over. You're still standing, breathing hard.",
+                    "Quiet comes back. Nothing left moving but you.",
+                ], ""), animate=True)
+                result = "victory"
+                combat_log.append("all enemies defeated")
+            else:
+                interface.log(_line(_ROUT, ""), animate=True)
+                result = "routed"
+                combat_log.append("enemies routed")
+
+        interface.update(state, enemies)
 
     return {
         "result": result,
         "log": combat_log,
-        "enemies_defeated": [e["name"] for e in enemies if e["hp"] <= 0],
+        "enemies_defeated": [e.name for e in enemies if e.status == "down"],
+        "enemies_fled": [e.name for e in enemies if e.status == "fled"],
+        "enemies_surrendered": [e.name for e in enemies if e.status == "surrendered"],
     }

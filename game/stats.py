@@ -69,13 +69,19 @@ class SessionStats:
                 for ftype, count in failure_types.items():
                     lines.append(f"    {ftype}: {count}")
 
-            # token trend — compare first half vs second half of session
-            if self.total_calls >= 4:
-                mid = self.total_calls // 2
-                first_half_avg  = sum(c.input_tokens for c in self.calls[:mid])  / mid
-                second_half_avg = sum(c.input_tokens for c in self.calls[mid:]) / (self.total_calls - mid)
+            # Token trend — first half vs second half, NARRATIVE turns only (turn >= 0).
+            # Background calls (synopsis, manifest, world tick, all logged with turn -1
+            # or via player_input tags) are small and would dilute the signal; this is
+            # meant to answer "is the per-turn prompt growing as the campaign ages?"
+            turn_calls = [c for c in self.calls if c.turn >= 0 and c.player_input
+                          not in ("[manifest]",)]
+            if len(turn_calls) >= 4 and turn_calls[0].input_tokens:
+                mid = len(turn_calls) // 2
+                first_half_avg = sum(c.input_tokens for c in turn_calls[:mid]) / mid
+                second_half_avg = sum(c.input_tokens for c in turn_calls[mid:]) / (len(turn_calls) - mid)
                 delta = ((second_half_avg - first_half_avg) / first_half_avg) * 100
-                lines.append(f"  Input token drift: {delta:+.1f}% (first half → second half)")
+                lines.append(f"  Input token drift: {delta:+.1f}% "
+                             "(first half → second half, narrative turns only)")
 
             return "\n".join(lines)
 
@@ -93,5 +99,5 @@ class SessionStats:
                 "failed_calls": self.failed_calls,
                 "retry_successes": self.retry_successes,
             }
-            with open(logs.STATS_FILE, "w") as f:
+            with open(logs.STATS_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)

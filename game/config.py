@@ -16,35 +16,40 @@ _PLACEHOLDER_KEYS = {"", "your-api-key-here", "your-key-here", "sk-..."}
 # off the `config` module (e.g. config.MODEL_NARRATIVE) so reload() takes effect.
 API_KEY = None
 BASE_URL = None
-MODEL_NARRATIVE = "gpt-5.4-nano"
-MODEL_SUMMARY = "gpt-4o-mini"
+MODEL_NARRATIVE = "gpt-5.6-luna"
+MODEL_SUMMARY = "gpt-5.6-luna"
 REASONING_EFFORT = "low"
 UI_THEME = "dark"
+# Player-arranged sidebar card order (comma list of card ids); "" = the default.
+UI_SIDEBAR_ORDER = ""
 # Repaint cap for the Textual front-end (Textual's own default is 60). We default to
 # 120 so the HP drain / combat telegraph / typewriter render smoothly on a 120Hz panel
 # + fast terminal; idle cost is unchanged (Textual only repaints dirty regions). Set
 # UI_MAX_FPS=60 (or lower) for slow terminals / SSH, or 0 to fall back to Textual's 60.
 UI_MAX_FPS = 120
-# Day/night lighting phase: warm the whole palette a touch by in-game day, cool it
-# by night. On by default; set UI_DAYNIGHT=0 to keep the flat theme.
-UI_DAYNIGHT = True
+# Typewriter pace for all prose, in characters per second. 0 = instant. Also
+# switchable in-game from Settings → Text speed.
+UI_TYPEWRITER_CPS = 80
 
 
 def _read_env():
     global API_KEY, BASE_URL, MODEL_NARRATIVE, MODEL_SUMMARY, REASONING_EFFORT, UI_THEME
-    global UI_MAX_FPS, UI_DAYNIGHT
+    global UI_MAX_FPS, UI_TYPEWRITER_CPS, UI_SIDEBAR_ORDER
     API_KEY = os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
     BASE_URL = os.getenv("LLM_BASE_URL") or None
-    MODEL_NARRATIVE = os.getenv("MODEL_NARRATIVE", "gpt-5.4-nano")
-    MODEL_SUMMARY = os.getenv("MODEL_SUMMARY", "gpt-4o-mini")
+    MODEL_NARRATIVE = os.getenv("MODEL_NARRATIVE", "gpt-5.6-luna")
+    MODEL_SUMMARY = os.getenv("MODEL_SUMMARY", "gpt-5.6-luna")
     REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT", "low")
     UI_THEME = os.getenv("UI_THEME", "dark")
+    UI_SIDEBAR_ORDER = os.getenv("UI_SIDEBAR_ORDER", "")
     try:
         UI_MAX_FPS = int(os.getenv("UI_MAX_FPS", "120") or 120)
     except ValueError:
         UI_MAX_FPS = 120
-    UI_DAYNIGHT = (os.getenv("UI_DAYNIGHT", "1").strip().lower()
-                   not in {"0", "false", "no", "off"})
+    try:
+        UI_TYPEWRITER_CPS = max(0, int(os.getenv("UI_TYPEWRITER_CPS", "80") or 80))
+    except ValueError:
+        UI_TYPEWRITER_CPS = 80
 
 
 # Load .env here so config is correct no matter which entry point imports it.
@@ -63,13 +68,21 @@ def needs_setup() -> bool:
     return not API_KEY or API_KEY.strip() in _PLACEHOLDER_KEYS
 
 
-def reasoning_kwargs() -> dict:
-    """Returns {"reasoning_effort": ...} to add to a model call, or an empty {}
-    when it shouldn't be sent at all (providers other than OpenAI, or models that
-    don't do reasoning). The caller spreads it into the call with **."""
-    if REASONING_EFFORT and REASONING_EFFORT.lower() != "none":
-        return {"reasoning_effort": REASONING_EFFORT}
-    return {}
+def reasoning_kwargs(effort: str | None = None) -> dict:
+    """The `reasoning_effort` kwarg for a model call, spread in by the caller with
+    `**`, or an empty {} when it must not be sent at all. An EMPTY
+    LLM_REASONING_EFFORT is the "this provider doesn't do reasoning" signal
+    (Gemini / Ollama / older OpenAI-compatible endpoints — their presets set it to
+    ""), so only that gates the param out. Pass `effort` to request a level for ONE
+    call - e.g. "none" (reasoning off) on pure summarization, where reasoning tokens
+    would only add cost, latency, and (on a tight max_completion_tokens budget) risk
+    eating the output. GPT-5.6-class levels: none / low / medium / high / xhigh / max.
+    This is reasoning DEPTH only - it never touches the priority/low-latency service
+    tier (that ~2x's cost and stays off; it would belong on the narrative call, if
+    anywhere, not on background work)."""
+    if not REASONING_EFFORT:
+        return {}
+    return {"reasoning_effort": (effort or REASONING_EFFORT).strip().lower()}
 
 
 def make_client(api_key: str | None = None, base_url: str | None = None) -> OpenAI:
@@ -88,8 +101,8 @@ PROVIDER_PRESETS = {
     "openai": {
         "label": "OpenAI",
         "LLM_BASE_URL": "",
-        "MODEL_NARRATIVE": "gpt-5.4-nano",
-        "MODEL_SUMMARY": "gpt-4o-mini",
+        "MODEL_NARRATIVE": "gpt-5.6-luna",
+        "MODEL_SUMMARY": "gpt-5.6-luna",
         "LLM_REASONING_EFFORT": "low",
     },
     "gemini": {
@@ -120,7 +133,7 @@ def write_env(updates: dict):
     """Merge key=value updates into .env, preserving existing lines/comments."""
     lines = []
     if os.path.exists(ENV_PATH):
-        with open(ENV_PATH, "r") as f:
+        with open(ENV_PATH, "r", encoding="utf-8") as f:
             lines = f.read().splitlines()
     out, seen = [], set()
     for line in lines:
@@ -135,5 +148,5 @@ def write_env(updates: dict):
     for k, v in updates.items():
         if k not in seen:
             out.append(f"{k}={v}")
-    with open(ENV_PATH, "w") as f:
+    with open(ENV_PATH, "w", encoding="utf-8") as f:
         f.write("\n".join(out) + "\n")

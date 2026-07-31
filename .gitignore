@@ -5,12 +5,9 @@ __pycache__/
 *.pyo
 logs/
 .DS_Store
-theorycrafting.txt
 
-# personal working notes, not for the repo
-implementation_details.md
-changelog.md
-TODO.md
+# personal working notes + design docs, not for the repo (changelog,
+# implementation details, port checklist, theorycrafting, design refs)
 docs/
 
 # CLI-only session recorder + its artifacts (testing tool, never shipped)
@@ -20,11 +17,15 @@ tests/.gamelogs/
 tests/.session_state.pkl
 tests/.session_hot.json
 tests/.session_meta.json
-# stress-test inputs (gitignored)
+# stress-test / judgment inputs for the CLI recorder (gitignored, not shipped)
 tests/inputs/
+tests/inputs_*.txt
 
 # retired pygame front-end (moved out of the tracked tree during the Textual port)
 legacy/
 
-# internal Textual-port checklist, not for the repo
-TODO_TEXTUAL_PORT.md
+# personal resume audit (not repo content)
+resume_bullet.md
+
+# personal implementation review worksheet (not repo content)
+implementation_quiz.md
