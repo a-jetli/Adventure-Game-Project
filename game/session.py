@@ -1,0 +1,309 @@
+"""Ownership boundary for one live campaign."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, replace
+
+from game.engine import EngineState
+from game.memory import (
+    ArcRefreshCandidate,
+    CampaignStore,
+    CompactionWorker,
+    PreparedNarratorMemory,
+    compact_candidate,
+    format_recent_transcript,
+    refresh_arc_candidate,
+)
+from game.packet import (
+    MEMORY_BUDGET,
+    estimate_tokens,
+    format_local_world,
+    format_relevant_quests,
+)
+from game.schema import NarratorMemoryProposals
+from game.stats import RetrievalRecord
+
+
+def _state_entity_records(state: EngineState) -> list[tuple[str, str, tuple[str, ...]]]:
+    places = {state.location, *state.visited_locations}
+    places.update(state.location_descriptions)
+    for source, connections in state.location_graph.items():
+        places.add(source)
+        places.update(connections.values())
+    places.update(npc.location for npc in state.npcs.values() if npc.location)
+
+    records = [("location", name, ()) for name in sorted(places) if name]
+    records.extend(
+        ("person", npc.name, (npc.id,))
+        for npc in state.npcs.values() if npc.name
+    )
+    items = [
+        *state.weapons, *state.armor, *state.consumables, *state.trinkets,
+    ]
+    records.extend(
+        ("item", item.name, ()) for item in items
+        if item.name and item.name.casefold() not in {"fists", "none"}
+    )
+    return records
+
+
+def _format_state_entity_ids(state: EngineState, identities: dict) -> str:
+    names: list[tuple[str, str]] = []
+
+    def add(kind: str, name: str | None) -> None:
+        if not name:
+            return
+        entity_id = identities.get((kind, " ".join(name.casefold().split())))
+        if entity_id and (name, entity_id) not in names:
+            names.append((name, entity_id))
+
+    add("location", state.location)
+    for destination in state.connections_from(state.location).values():
+        add("location", destination)
+    for name in state.visited_locations[-5:]:
+        add("location", name)
+    for npc in state.npcs_at(state.location):
+        add("person", npc.name)
+    if state.active_npc and state.active_npc in state.npcs:
+        add("person", state.npcs[state.active_npc].name)
+    for item in [*state.weapons, *state.armor, *state.consumables, *state.trinkets]:
+        if item.name.casefold() not in {"fists", "none"}:
+            add("item", item.name)
+    if not names:
+        return ""
+    return (
+        "STABLE MEMORY IDS FOR CURRENT ENGINE STATE:\n"
+        + "\n".join(f"- {name} [{entity_id}]" for name, entity_id in names[:24])
+    )
+
+
+@dataclass(frozen=True)
+class CampaignContext:
+    """Everything a narrator prompt draws from stored memory, still untrimmed.
+
+    The packet builder decides what fits; this only decides what exists. Blocks
+    stay separate so a budget can drop a whole one instead of cutting a list in
+    half.
+    """
+
+    index: tuple[str, ...] = ()
+    transcript: tuple[str, ...] = ()
+    world: tuple[str, ...] = ()
+    retrieved: str = ""
+
+    def with_turn(self, block: str) -> "CampaignContext":
+        """Add the turn just played, for a follow-up call inside the same turn."""
+        if not block.strip():
+            return self
+        return replace(self, transcript=self.transcript + (block,))
+
+
+def _state_delta(before: dict, after: dict) -> dict:
+    """Record each accepted top-level state change without duplicating the snapshot."""
+    return {
+        key: {"before": before.get(key), "after": after.get(key)}
+        for key in sorted(before.keys() | after.keys())
+        if before.get(key) != after.get(key)
+    }
+
+
+class GameSession:
+    """Owns live engine state, persistence, and background memory application."""
+
+    def __init__(self, state: EngineState, store: CampaignStore, client, model: str,
+                 serialize_state, session_stats=None):
+        self.state = state
+        self.store = store
+        self._serialize_state = serialize_state
+        self._session_stats = session_stats
+        self._background_messages: list[str] = []
+        self.store.recover_interrupted_jobs()
+        self._worker = CompactionWorker(
+            lambda candidate: (
+                refresh_arc_candidate(
+                    client, candidate, model=model, session_stats=session_stats
+                )
+                if isinstance(candidate, ArcRefreshCandidate)
+                else compact_candidate(
+                    client, candidate, model=model, session_stats=session_stats
+                )
+            )
+        )
+
+    def save(self) -> None:
+        data = self._serialize_state(self.state)
+        self.store.save_state(data, self.state.player.name, self.state.session_turn)
+
+    def record_turn(self, player_input: str, narrative: str, state_changes: dict,
+                    state_before: dict, combat: dict | None = None,
+                    aftermath: str = "",
+                    memory_proposals: NarratorMemoryProposals | None = None) -> int:
+        state_data = self._serialize_state(self.state)
+        narrator_memory = self.prepare_memory(
+            memory_proposals or NarratorMemoryProposals()
+        )
+        turn_id = self.store.commit_completed_turn(
+            state_data=state_data,
+            player_name=self.state.player.name,
+            current_turn=self.state.session_turn,
+            player_input=player_input,
+            narrative=narrative,
+            state_changes=state_changes,
+            accepted_changes=_state_delta(state_before, state_data),
+            combat=combat,
+            aftermath=aftermath,
+            narrator_memory=narrator_memory,
+        )
+        self._schedule_background()
+        return turn_id
+
+    def prepare_memory(
+        self, proposals: NarratorMemoryProposals
+    ) -> PreparedNarratorMemory:
+        return self.store.prepare_narrator_memory(proposals)
+
+    def context(self, player_input: str = "", retrieved: str = "") -> CampaignContext:
+        """Gather stored memory for one narrator call.
+
+        The local world packet is reached by stable ID from the current location,
+        so nothing arrives here because two sentences happened to share a word.
+        """
+        identities = self.store.ensure_entities(_state_entity_records(self.state))
+        world = self.store.local_world(self.state.location)
+        world_blocks = format_local_world(world)
+        identity_block = _format_state_entity_ids(self.state, identities)
+        if identity_block:
+            world_blocks.append(identity_block)
+        quests = format_relevant_quests(self.state.quests, world)
+        if quests:
+            world_blocks.append(quests)
+        if not retrieved and player_input.strip():
+            retrieved = self.store.automatic_recall(player_input)
+        return CampaignContext(
+            index=tuple(self.store.campaign_index()),
+            transcript=tuple(format_recent_transcript(self.store.recent_turns())),
+            world=tuple(world_blocks),
+            retrieved=retrieved,
+        )
+
+    def retrieve(self, request) -> str:
+        result = self.store.retrieve_request(request)
+        estimated_tokens = estimate_tokens(result.text)
+        if self._session_stats is not None:
+            self._session_stats.record_retrieval(RetrievalRecord(
+                turn=self.state.session_turn,
+                reason=request.reason,
+                requested={
+                    "queries": len(request.queries),
+                    "entities": len(request.entity_ids),
+                    "events": len(request.event_ids),
+                    "arcs": len(request.arc_ids),
+                    "source_turns": len(request.source_turn_ids),
+                },
+                found_records=result.found_records,
+                missing_targets=list(result.missing_targets),
+                ambiguous_queries=list(result.ambiguous_queries),
+                estimated_tokens=estimated_tokens,
+                empty=result.found_records == 0,
+                oversized=estimated_tokens > MEMORY_BUDGET,
+            ))
+        return result.text
+
+    def start_compaction_if_needed(self) -> bool:
+        if self._worker.busy:
+            return False
+        self.store.requeue_retryable_jobs()
+        self.store.queue_compaction_job()
+        candidate = self.store.claim_background_job()
+        if candidate is None:
+            return False
+        try:
+            if self._worker.submit(candidate):
+                return True
+        except Exception:
+            self.store.release_background_job(candidate.job_id)
+            raise
+        self.store.release_background_job(candidate.job_id)
+        return False
+
+    def _schedule_background(self) -> None:
+        """Scheduling is separate from the turn transaction that already succeeded."""
+        try:
+            self.start_compaction_if_needed()
+        except Exception as exc:
+            self._background_messages.append(
+                "Background memory scheduling failed; saved turns are intact. "
+                "It will retry on the next input. "
+                f"{type(exc).__name__}: {exc}"
+            )
+
+    def apply_background_results(self) -> list[str]:
+        messages = []
+        had_failure = False
+        for proposal in self._worker.drain():
+            is_arc = isinstance(proposal.candidate, ArcRefreshCandidate)
+            if proposal.error:
+                self.store.fail_background_job(
+                    proposal.candidate.job_id, proposal.error
+                )
+                if (
+                    not is_arc
+                    and self.store.background_job_used_fallback(
+                        proposal.candidate.job_id
+                    )
+                ):
+                    messages.append(
+                        "Stored source-backed fallback memory after three failed summaries."
+                    )
+                else:
+                    messages.append(
+                        "Arc-summary refresh failed; the prior summary remains active."
+                        if is_arc else
+                        "Story-memory processing failed; source turns remain recent."
+                    )
+                    had_failure = True
+            elif is_arc and self.store.apply_arc_summary(proposal):
+                messages.append(f"Refreshed story arc: {proposal.candidate.title}.")
+            elif not is_arc and self.store.apply_job_compaction(proposal):
+                first = proposal.candidate.turns[0].turn_number
+                last = proposal.candidate.turns[-1].turn_number
+                if self.store.background_job_used_fallback(
+                    proposal.candidate.job_id
+                ):
+                    messages.append(
+                        f"Stored source-backed fallback memory for turns {first}-{last}."
+                    )
+                else:
+                    messages.append(f"Stored story memory for turns {first}-{last}.")
+            else:
+                messages.append(
+                    "Rejected a stale or incomplete arc summary."
+                    if is_arc else
+                    "Rejected stale or incomplete story memory."
+                )
+                had_failure = True
+        if not had_failure:
+            self._schedule_background()
+        messages.extend(self._background_messages)
+        self._background_messages.clear()
+        return messages
+
+    def finish_background(self, timeout_seconds: float = 300.0) -> list[str]:
+        """Drain queued memory work for a headless run, or fail on a timeout."""
+        deadline = time.monotonic() + timeout_seconds
+        messages: list[str] = []
+        while True:
+            batch = self.apply_background_results()
+            messages.extend(batch)
+            if any("failed" in message.lower() or "rejected" in message.lower()
+                   for message in batch):
+                raise RuntimeError(batch[-1])
+            if not self._worker.busy and not self.start_compaction_if_needed():
+                return messages
+            if time.monotonic() >= deadline:
+                raise TimeoutError("background memory work did not finish in time")
+            time.sleep(0.05)
+
+    def close(self) -> None:
+        self._worker.close()

@@ -1,3 +1,5 @@
+<!-- [TODO] Current-engine reference only. Do not wire into the target architecture. -->
+
 # recovery
 order: sequence
 cues: recover, recuperate, convalesce, heal up, mend, get treatment, treat the wound, nurse me back, the fever, the infection, back on my feet

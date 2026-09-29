@@ -1,5 +1,9 @@
-from pydantic import BaseModel, Field
-from typing import Literal
+import re
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from game.identity import stable_id_kind
 
 
 class WeaponItem(BaseModel):
@@ -63,7 +67,6 @@ class NPCUpdate(BaseModel):
     description: str | None = None  # set once, on first meeting
     voice: str | None = None  # set once, on first meeting
     temperament: str | None = None  # one word, inherent leaning; set once, on first meeting
-    note: str | None = None  # a durable fact to append (promise, knowledge)
     # A relation between THIS person and another KNOWN person, recorded when the
     # story establishes it: tie_to = the other's exact id, tie_word = one word for
     # the relation as this person holds it (rival, kin, debtor, patron, partner,
@@ -73,11 +76,6 @@ class NPCUpdate(BaseModel):
     tie_word: str | None = None
     tie_note: str | None = None
     present: bool = True  # are they in the scene this turn
-
-
-class WorldFactItem(BaseModel):
-    text: str
-    location: str | None = None  # null = global / world-level fact
 
 
 class EnemyDescriptor(BaseModel):
@@ -198,7 +196,6 @@ class StateChanges(BaseModel):
     from_direction: str | None = None  # how the player travelled here from the last place
     inventory: InventoryUpdate = Field(default_factory=InventoryUpdate)
     npcs: list[NPCUpdate] = Field(default_factory=list)
-    new_log_needed: bool = False
     combat_triggered: bool = False
     # One entry per distinct KIND of enemy in the fight. Several entries = a mixed
     # group. Leave empty when combat_triggered is false.
@@ -249,68 +246,229 @@ class StateChanges(BaseModel):
     # spend one use from their reserve. Null when they used nothing, or when it doesn't
     # drain. Never set it for something they don't have.
     capability_used: str | None = None
-    world_facts_add: list[WorldFactItem] = Field(default_factory=list)
+
+
+TemporaryEntityID = Annotated[
+    str,
+    Field(pattern=r"^new:[a-z0-9][a-z0-9-]{0,63}$"),
+]
+BoundedText = Annotated[str, Field(min_length=1, max_length=1000)]
+ENTITY_ID_KINDS = {"location", "person", "creature", "item", "faction"}
+_TEMPORARY_ENTITY_ID = re.compile(r"^new:[a-z0-9][a-z0-9-]{0,63}$")
+
+
+def _is_entity_reference(value: str) -> bool:
+    return bool(_TEMPORARY_ENTITY_ID.fullmatch(value)) or stable_id_kind(value) in ENTITY_ID_KINDS
+
+
+class EntityProposal(BaseModel):
+    """A new world entity. The engine replaces temporary_id with a stable ID."""
+
+    temporary_id: TemporaryEntityID
+    kind: Literal["location", "person", "creature", "item", "faction"]
+    name: Annotated[str, Field(min_length=1, max_length=160)]
+    aliases: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(
+        default_factory=list, max_length=12
+    )
+    parent_ref: Annotated[str, Field(max_length=80)] | None = None
+
+    @field_validator("parent_ref")
+    @classmethod
+    def parent_must_be_an_entity_reference(cls, value: str | None) -> str | None:
+        if value is not None and not _is_entity_reference(value):
+            raise ValueError("parent_ref must be a stable or temporary entity ID")
+        return value
+
+
+class AliasProposal(BaseModel):
+    """Add names learned for an existing entity without creating another entity."""
+
+    entity_ref: Annotated[str, Field(min_length=1, max_length=80)]
+    aliases: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(
+        min_length=1, max_length=12
+    )
+
+    @field_validator("entity_ref")
+    @classmethod
+    def entity_must_be_a_reference(cls, value: str) -> str:
+        if not _is_entity_reference(value):
+            raise ValueError("entity_ref must be a stable or temporary entity ID")
+        return value
+
+
+class FactProposal(BaseModel):
+    """Create a fact or change the lifecycle of an existing fact."""
+
+    action: Literal["establish", "reveal", "dispute", "confirm", "end"] = "establish"
+    fact_ref: Annotated[str, Field(max_length=80)] | None = None
+    subject_ref: Annotated[str, Field(max_length=80)] | None = None
+    text: Annotated[str, Field(max_length=1000)] = ""
+    visibility: Literal["known", "hinted", "hidden"] = "known"
+
+    @field_validator("subject_ref")
+    @classmethod
+    def subject_must_be_an_entity_reference(cls, value: str | None) -> str | None:
+        if value is not None and not _is_entity_reference(value):
+            raise ValueError("subject_ref must be a stable or temporary entity ID")
+        return value
+
+    @field_validator("fact_ref")
+    @classmethod
+    def fact_must_be_a_stable_id(cls, value: str | None) -> str | None:
+        if value is not None and stable_id_kind(value) != "fact":
+            raise ValueError("fact_ref must be a stable fact ID")
+        return value
+
+    @model_validator(mode="after")
+    def action_has_the_right_fields(self):
+        if self.action == "establish":
+            if self.fact_ref is not None:
+                raise ValueError("a new fact cannot already have a stable fact ID")
+            if self.subject_ref is None or not self.text.strip():
+                raise ValueError("a new fact needs a subject and text")
+        else:
+            if self.fact_ref is None:
+                raise ValueError(f"{self.action} needs a stable fact ID")
+            if self.subject_ref is not None:
+                raise ValueError(
+                    f"{self.action} gets its subject from the existing fact"
+                )
+            if self.action != "dispute" and self.text.strip():
+                raise ValueError(f"{self.action} does not accept replacement text")
+        return self
+
+
+class HookProposal(BaseModel):
+    """Open a hook or change one already identified by a stable hook ID."""
+
+    action: Literal["open", "reinforce", "resolve", "abandon"]
+    hook_ref: Annotated[str, Field(max_length=80)] | None = None
+    title: Annotated[str, Field(max_length=200)] = ""
+    summary: Annotated[str, Field(max_length=1000)] = ""
+    anchor_ref: Annotated[str, Field(max_length=80)] | None = None
+    priority: Annotated[int, Field(ge=0, le=100)] | None = None
+
+    @field_validator("anchor_ref")
+    @classmethod
+    def anchor_must_be_an_entity_reference(cls, value: str | None) -> str | None:
+        if value is not None and not _is_entity_reference(value):
+            raise ValueError("anchor_ref must be a stable or temporary entity ID")
+        return value
+
+    @model_validator(mode="after")
+    def action_has_the_right_reference(self):
+        if self.action == "open":
+            if self.hook_ref is not None:
+                raise ValueError("a new hook cannot already have a stable hook ID")
+            if not self.title.strip():
+                raise ValueError("a new hook needs a title")
+        elif stable_id_kind(self.hook_ref or "") != "hook":
+            raise ValueError("an existing hook action needs a stable hook ID")
+        return self
+
+
+class RelationProposal(BaseModel):
+    """Create or change one directed relationship between two entities."""
+
+    action: Literal["establish", "dispute", "end"]
+    subject_ref: Annotated[str, Field(min_length=1, max_length=80)]
+    relation: Annotated[str, Field(min_length=1, max_length=100)]
+    object_ref: Annotated[str, Field(min_length=1, max_length=80)]
+    note: Annotated[str, Field(max_length=1000)] = ""
+
+    @field_validator("subject_ref", "object_ref")
+    @classmethod
+    def endpoints_must_be_entity_references(cls, value: str) -> str:
+        if not _is_entity_reference(value):
+            raise ValueError("relationship endpoints must be stable or temporary entity IDs")
+        return value
+
+    @model_validator(mode="after")
+    def endpoints_must_differ(self):
+        if self.subject_ref == self.object_ref:
+            raise ValueError("a relationship cannot point to the same entity")
+        return self
+
+
+class NarratorMemoryProposals(BaseModel):
+    """Typed memory changes proposed by one narrator response."""
+
+    new_entities: list[EntityProposal] = Field(default_factory=list, max_length=12)
+    aliases: list[AliasProposal] = Field(default_factory=list, max_length=12)
+    facts: list[FactProposal] = Field(default_factory=list, max_length=24)
+    hooks: list[HookProposal] = Field(default_factory=list, max_length=12)
+    relations: list[RelationProposal] = Field(default_factory=list, max_length=12)
+
+
+class MemoryRequest(BaseModel):
+    """One bounded request for campaign memory before final narration."""
+
+    queries: list[Annotated[str, Field(min_length=1, max_length=200)]] = Field(
+        default_factory=list, max_length=4
+    )
+    entity_ids: list[str] = Field(default_factory=list, max_length=8)
+    event_ids: list[str] = Field(default_factory=list, max_length=8)
+    arc_ids: list[str] = Field(default_factory=list, max_length=4)
+    source_turn_ids: list[Annotated[int, Field(ge=1)]] = Field(
+        default_factory=list, max_length=12
+    )
+    include_source_excerpts: bool = False
+    reason: Annotated[str, Field(max_length=300)] = ""
+
+    @field_validator("entity_ids")
+    @classmethod
+    def requested_entities_use_stable_ids(cls, values: list[str]) -> list[str]:
+        if any(stable_id_kind(value) not in ENTITY_ID_KINDS for value in values):
+            raise ValueError("entity_ids must contain stable entity IDs")
+        return values
+
+    @field_validator("event_ids")
+    @classmethod
+    def requested_events_use_stable_ids(cls, values: list[str]) -> list[str]:
+        if any(stable_id_kind(value) != "event" for value in values):
+            raise ValueError("event_ids must contain stable event IDs")
+        return values
+
+    @field_validator("arc_ids")
+    @classmethod
+    def requested_arcs_use_stable_ids(cls, values: list[str]) -> list[str]:
+        if any(stable_id_kind(value) != "arc" for value in values):
+            raise ValueError("arc_ids must contain stable arc IDs")
+        return values
+
+    @model_validator(mode="after")
+    def request_has_a_target(self):
+        if not any((
+            self.queries, self.entity_ids, self.event_ids, self.arc_ids,
+            self.source_turn_ids,
+        )):
+            raise ValueError("a memory request needs at least one target")
+        return self
 
 
 class LLMResponse(BaseModel):
-    narrative: str
-    state_changes: StateChanges
+    mode: Literal["narrate", "request_memory"]
+    narrative: str = ""
+    state_changes: StateChanges = Field(default_factory=StateChanges)
+    memory_proposals: NarratorMemoryProposals = Field(
+        default_factory=NarratorMemoryProposals
+    )
+    context_request: MemoryRequest | None = None
 
-
-class DirectorManifest(BaseModel):
-    """The thread ledger's judgment for one turn, made BEFORE the narrator
-    writes. You only judge the fiction; the engine owns every pointer move and
-    validates every id — an id it doesn't know is simply ignored."""
-    # The ONE running thread this turn engages, or the ONE offered shape the
-    # player is clearly starting, by exact id. Null when the turn is about
-    # something else — most turns are.
-    thread: str | None = None
-    # Step ids whose done-when condition the story has now CLEARLY met, judged
-    # from what already happened — never from what the player merely announces.
-    # Usually empty or one id.
-    completed_stages: list[str] = Field(default_factory=list)
-    # True only when the player has plainly walked away from the engaged thread
-    # or the fiction has killed it (its dies-when line).
-    abandoned: bool = False
-
-
-class WorldDevelopment(BaseModel):
-    """One small thing that shifted in the world offscreen, between scenes. Only
-    ever advances things that already exist — see the world-director prompt."""
-    summary: str  # one-line description of what changed
-    world_fact: str | None = None  # a durable consequence to record
-    world_fact_location: str | None = None  # place it's tied to (null = global)
-    npc_id: str | None = None  # an EXISTING npc this concerns (reuse exact id)
-    npc_new_location: str | None = None  # where that npc moved to
-    npc_note: str | None = None  # a durable fact to append to that npc
-    quest_id: str | None = None  # an EXISTING active quest to nudge
-    quest_stage: str | None = None  # present-tense progress line for it
-
-
-class FrontMove(BaseModel):
-    """At most ONE move of the world's slow weather per tick. A front is a threat or
-    opportunity with its own agenda, built only from what play has already created.
-    The engine enforces the pace (a front moves at most every several turns), the cap
-    on live fronts, and the climax; you judge the fiction."""
-    action: Literal["open", "advance", "resolve"]
-    # kebab id: a NEW one when opening; the EXACT existing one otherwise.
-    front_id: str
-    title: str = ""     # open only: a short name for the thing in motion
-    agenda: str = ""    # open only: what it is moving toward if nobody stops it
-    # advance/resolve: the VISIBLE trace this step leaves in the world - something a
-    # person standing there could notice (a posted notice, a face gone missing,
-    # prices moved, guards doubled). Recorded as a world fact; required to advance.
-    sign: str = ""
-    sign_location: str | None = None  # place the sign is tied to (null = world-level)
-
-
-class FactMerge(BaseModel):
-    """The compacted rewrite of a ledger's oldest stretch. Fewer lines than you
-    were given, nothing invented, no name/place/debt/consequence lost."""
-    merged: list[WorldFactItem] = Field(default_factory=list)
-
-
-class WorldTick(BaseModel):
-    developments: list[WorldDevelopment] = Field(default_factory=list)
-    # One front move this tick, or null. Most ticks are null.
-    front: FrontMove | None = None
+    @model_validator(mode="after")
+    def mode_matches_payload(self):
+        if self.mode == "request_memory":
+            if self.context_request is None:
+                raise ValueError("request_memory mode needs context_request")
+            if self.narrative.strip():
+                raise ValueError("request_memory mode cannot include narration")
+            if self.state_changes != StateChanges():
+                raise ValueError("request_memory mode cannot change state")
+            if self.memory_proposals != NarratorMemoryProposals():
+                raise ValueError("request_memory mode cannot propose memory changes")
+        else:
+            if self.context_request is not None:
+                raise ValueError("narrate mode cannot include context_request")
+            if not self.narrative.strip():
+                raise ValueError("narrate mode needs player-facing narration")
+        return self

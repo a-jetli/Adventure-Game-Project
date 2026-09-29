@@ -311,10 +311,8 @@ THEMES = {
     "ember": _THEME_EMBER,
 }
 THEME_LABELS = {
-    "dark": "Dark — ink & brass", "light": "Light — daybook",
-    "earthy": "Earthy — hearth", "cyber": "Cyber — neon rain",
-    "wisteria": "Wisteria — dusk garden", "matcha": "Matcha — tea house",
-    "ember": "Ember — banked fire",
+    "dark": "Dark", "light": "Light", "earthy": "Earthy", "cyber": "Cyber",
+    "wisteria": "Wisteria", "matcha": "Matcha", "ember": "Ember",
 }
 
 # What `from game.palette import *` exposes: every themeable color, the layout

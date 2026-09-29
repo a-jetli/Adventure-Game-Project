@@ -1,3 +1,5 @@
+<!-- [TODO] Current-engine reference only. Do not wire into the target architecture. -->
+
 # a-vigil
 order: sequence
 cues: guard the, guard her, guard him, guard them, guard it, stand watch, keep watch, watch over, protect her, protect him, protect them, protect the, see them safe, bodyguard, escort her, escort him, escort the, keep it safe, keep her safe, keep him safe

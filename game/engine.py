@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 
 # How many combat rounds a consumable buff lasts when applied.
 DEFAULT_BUFF_ROUNDS = 3
+DEFAULT_SETTING = "medieval fantasy"
+DEFAULT_TONE = "plain, grounded, and human"
 
 # Reverse directions, used to record the return edge in the location graph.
 OPPOSITE_DIRECTION = {
@@ -86,7 +88,7 @@ class QuestData:
 class NPCRecord:
     """A durable, structured record of a single NPC. The id is the stable
     identity (a slug); everything else can change over time. description, voice,
-    and temperament anchor consistency; facts holds promises/knowledge; location
+    and temperament anchor consistency; narrative facts live in campaign memory; location
     is the engine's last knowledge of where they are (or said they'd be).
     temperament is what they inherently are; disposition is how they take to the
     player."""
@@ -98,7 +100,6 @@ class NPCRecord:
     description: str = ""
     voice: str = ""
     temperament: str = ""
-    facts: list[str] = field(default_factory=list)
     # Relations to OTHER registered people, recorded from play only (both ends
     # must already exist - no webs invented wholesale). One-directional on
     # purpose: A owing B is not B owing A; retrieval shows both directions.
@@ -126,13 +127,6 @@ def _clean_npc_name(name: str | None, npc_id: str) -> str:
     return n
 
 
-@dataclass
-class WorldFact:
-    """A durable consequence of play. location scopes it to a place; None means
-    it's a world-level fact surfaced everywhere."""
-    text: str
-    location: str | None = None
-    turn: int = 0
 
 
 @dataclass
@@ -240,39 +234,6 @@ class Condition:
     earned_day: int = 0
 
 
-@dataclass
-class ThreadState:
-    """A running instance of a procedure (a multi-step guidance file under
-    prompts/procedures/). The procedure is the SHAPE (learning a skill, an
-    investigation); a thread is one live instance of it in this campaign. The
-    engine tracks only the mechanics — which steps are done, when it moved —
-    and injects the current step's guidance each turn the player touches it.
-    The judgment of whether a step finished comes from the manifest call; the
-    guidance prose lives in the markdown, editable without touching code."""
-    procedure_id: str
-    done_stages: list[str] = field(default_factory=list)
-    opened_turn: int = 0
-    last_advanced_turn: int = 0
-    last_engaged_turn: int = 0
-
-
-@dataclass
-class ArcSummary:
-    """A SEALED stretch of the story — immutable campaign memory.
-
-    The rolling `synopsis` has a fixed size budget, so folding turns into it forever
-    means re-compressing the same text over and over: old detail thins out and
-    eventually vanishes (a funnel that leaks). Instead, when the synopsis fills up it
-    is sealed into one of these and never rewritten again, and a fresh synopsis starts
-    from a short bridge. Sealed arcs stay searchable (recall / `/find`) and are listed
-    for the narrator as an index, so the past is RETRIEVED rather than crushed.
-    """
-    title: str
-    text: str
-    turn_start: int = 0
-    turn_end: int = 0
-    day_start: int = 0
-    day_end: int = 0
 
 
 @dataclass
@@ -280,7 +241,8 @@ class PlayerCharacter:
     name: str
     background: str
     tone: str
-    setting: str = ""  # the world/genre this story lives in; blank = grounded low fantasy
+    setting: str = ""
+    notes: str = ""  # Campaign preferences, not established world facts.
 
 
 @dataclass
@@ -316,8 +278,8 @@ class EngineState:
     charge_marker_day: int = 1          # day the reserves were last topped up
     # Lasting-but-not-permanent things riding on the character (see Condition).
     conditions: list[Condition] = field(default_factory=list)
-    # The world's slow weather (see Front). Advanced only by the world tick,
-    # surfaced only through the facts its signs plant. Resolved fronts stay in
+    # The world's slow weather (see Front). Front proposals are currently deferred;
+    # signs will surface through ordinary world facts if reintroduced. Resolved fronts stay in
     # the list as history (they're few - the cap keeps it so).
     fronts: list[Front] = field(default_factory=list)
     # Talk heard and maybe chased (see Rumor). Open ones ride retrieval; resolved
@@ -326,22 +288,15 @@ class EngineState:
     effects: list[StatusEffect] = field(default_factory=list)
     visited_locations: list[str] = field(default_factory=list)
     npcs: dict[str, NPCRecord] = field(default_factory=dict)
-    world_facts: list[WorldFact] = field(default_factory=list)
     location_types: dict[str, str] = field(default_factory=dict)
     location_graph: dict[str, dict[str, str]] = field(default_factory=dict)
     location_descriptions: dict[str, str] = field(default_factory=dict)  # place -> short gist
-    synopsis: str = ""  # evolving "story so far" — durable campaign memory (LLM working memory)
-    # Sealed stretches of story the synopsis has already grown past. Append-only —
-    # once sealed an arc is never rewritten, so old detail stops being re-compressed.
-    arcs: list[ArcSummary] = field(default_factory=list)
-    arc_started_turn: int = 0  # turn the CURRENT (unsealed) synopsis stretch began at
-    arc_started_day: int = 1   # day the current stretch began on
-    journal: list[dict] = field(default_factory=list)  # player-facing diary chapters: {turn,title,text}
-    last_chronicle_turn: int = 0  # turn the last journal chapter was triggered at
-    last_world_tick_turn: int = 0  # turn the last offscreen world tick was triggered at
-    last_consolidation_turn: int = 0  # turn the ledger-compaction job last ran
     session_turn: int = 0
-    turns_in_location: int = 0  # consecutive turns spent in the current place
+    # When True this is a "logged save": the driver appends a full per-turn trace to
+    # data/diagnostics/traces/<slot>.md. A debug aid, off by default,
+    # toggled in-game with /log; persisted so reopening the save resumes logging. Never
+    # affects gameplay or the prompt.
+    logging_on: bool = False
     # ── the turning year ──
     # The engine owns the calendar outright: season derives from the day counter,
     # and the model is never allowed to advance it (the TIME line it reads every
@@ -349,34 +304,8 @@ class EngineState:
     # Each campaign starts at a random point in the year (set at new game), so not
     # every story opens in spring. 0 on old saves = they simply started at spring.
     season_offset: int = 0
-    # Season index at the last committed turn; -1 = not synced yet. The Director
-    # fires ONE quiet "the season has turned" note when this trails the real
-    # index, then commit_plan re-syncs it - never a banner, never an announcement.
-    last_season_seen: int = -1
-    # Turn the last ambient flavor note rode a prompt (the Director rations them
-    # hard: one note, a cooldown, and dice - texture must stay scarce to be felt).
-    last_flavor_turn: int = 0
     active_npc: str | None = None  # id of the NPC currently in focus
     npc_idle_turns: int = 0
-    # ── the Director's state ──
-    # Running multi-step threads (see ThreadState / game/director.py).
-    threads: list[ThreadState] = field(default_factory=list)
-    # Recent picks per content-table section ("character/wants" -> [...]), so the
-    # same seed can't come up twice in a row. Bounded (director trims on record).
-    table_history: dict[str, list[str]] = field(default_factory=dict)
-    # Pacing counters, updated every turn from what actually changed. The engine
-    # decides WHEN a pacing note fires from these; the note text is authored
-    # markdown. turns_in_location above is the oldest of this family.
-    turns_since_new_location: int = 0
-    turns_since_new_npc: int = 0
-    turns_since_quest_activity: int = 0
-    smooth_turns: int = 0  # turns since anything pushed back (a hurt, a fight)
-    # place -> last turn the player stood there; how the long-absence note knows
-    # a return carries weight.
-    location_last_seen: dict[str, int] = field(default_factory=dict)
-    # table -> consecutive seeded uses; past the limit the next one is left to
-    # the model free-form, so authored seeds stay a flavour, not a mold.
-    seed_streaks: dict[str, int] = field(default_factory=dict)
 
     def advance_time(self, action_type: str):
         increments = {
@@ -409,25 +338,7 @@ class EngineState:
             self.day += 1   # slept/waited through midnight
         self.time_of_day = t % 24.0
 
-    def apply_state_changes(self, changes):
-        # Track how long the player's been parked in one place, so the loop-breaker
-        # can fire when a scene starts to stagnate. A genuine move resets it.
-        if changes.location and changes.location != self.location:
-            self.turns_in_location = 1
-        else:
-            self.turns_in_location += 1
-        # Pacing counters (see the Director). Each one answers "how long since the
-        # world last did X", read by the engine to decide when a pacing note fires.
-        # Computed up front, before the loops below mutate what they're measured
-        # against (a new NPC id must be judged against the registry as it stood).
-        self.turns_since_new_location = 0 if (changes.location and changes.location_is_new) \
-            else self.turns_since_new_location + 1
-        newly_met = any(u.id not in self.npcs for u in changes.npcs)
-        self.turns_since_new_npc = 0 if newly_met else self.turns_since_new_npc + 1
-        self.turns_since_quest_activity = 0 if (changes.quest_added or changes.quest_updated) \
-            else self.turns_since_quest_activity + 1
-        self.smooth_turns = 0 if (changes.hp_delta < 0 or changes.combat_triggered) \
-            else self.smooth_turns + 1
+    def apply_state_changes(self, changes, counts_as_turn: bool = True):
         if changes.location:
             prev_location = self.location
             self.location = changes.location
@@ -503,8 +414,6 @@ class EngineState:
                 rec.temperament = upd.temperament.strip()
             if upd.disposition_delta:
                 rec.disposition += upd.disposition_delta
-            if upd.note and upd.note not in rec.facts:
-                rec.facts.append(upd.note)
             # A tie between two KNOWN people. Both ends must already exist (the
             # emergent rule: relations are recorded from play, never asserted
             # into a web), no self-ties, and the same pair+word updates in place.
@@ -522,9 +431,7 @@ class EngineState:
                     existing_tie["note"] = note
             rec.last_seen_turn = self.session_turn
 
-        for wf in changes.world_facts_add:
-            if not any(f.text == wf.text and f.location == wf.location for f in self.world_facts):
-                self.world_facts.append(WorldFact(text=wf.text, location=wf.location, turn=self.session_turn))
+
 
         if changes.hp_delta:
             self.hp = max(0, min(self.max_hp, self.hp + changes.hp_delta))
@@ -599,19 +506,17 @@ class EngineState:
         # on day 2 while the prose already said day 21. advance_days is authoritative and
         # exact — it already covers the whole days, so set_time_of_day here only positions
         # the clock (no extra midnight wrap to double-count a day).
-        if changes.advance_days > 0:
-            self.day += changes.advance_days
-            target = self._LABEL_START_HOUR.get((changes.set_time_of_day or "").strip().lower())
-            if target is not None:
-                self.time_of_day = target
-        # A named wait/rest target is authoritative; otherwise advance by the action's pace.
-        elif getattr(changes, "set_time_of_day", None):
-            self.set_time_to_label(changes.set_time_of_day)
-        else:
-            self.advance_time(changes.action_type)
-        self.session_turn += 1
-        if self.location and self.location != "unknown":
-            self.location_last_seen[self.location] = self.session_turn
+        if counts_as_turn:
+            if changes.advance_days > 0:
+                self.day += changes.advance_days
+                target = self._LABEL_START_HOUR.get((changes.set_time_of_day or "").strip().lower())
+                if target is not None:
+                    self.time_of_day = target
+            elif getattr(changes, "set_time_of_day", None):
+                self.set_time_to_label(changes.set_time_of_day)
+            else:
+                self.advance_time(changes.action_type)
+            self.session_turn += 1
 
         present = [u.id for u in changes.npcs if u.present]
         if present:
@@ -625,12 +530,11 @@ class EngineState:
 
         # Progression last: the turn's quests/days are settled by now, and a milestone
         # tripped here gets named on the NEXT turn (see pending_advancement).
-        self.check_milestones()
-        # Don't let a model that ignores the naming request nag forever — after a few
-        # turns take the credit off the board rather than keep asking.
-        if (self.pending_advancement
-                and self.session_turn - self.pending_advancement_turn > 5):
-            self.pending_advancement = None
+        if counts_as_turn:
+            self.check_milestones()
+            if (self.pending_advancement
+                    and self.session_turn - self.pending_advancement_turn > 5):
+                self.pending_advancement = None
 
     def apply_character_sheet(self, sheet: dict):
         """Start this state from an imported character sheet (a parsed dict from
@@ -786,17 +690,6 @@ class EngineState:
         """NPCs the engine believes are at (or headed to) a location."""
         return [r for r in self.npcs.values() if r.location and r.location == location]
 
-    def relevant_world_facts(self, location: str, include_all_below: int = 30,
-                             scoped_cap: int = 12) -> list[WorldFact]:
-        """World facts to surface as ground truth, newest first. While the ledger
-        is small (≤ include_all_below), return ALL of it — a fact tied to a place
-        you've left is still true and the model must not contradict it. Only once
-        the ledger grows large do we fall back to scoping (this location + global),
-        capped at scoped_cap so the prompt never floods."""
-        if len(self.world_facts) <= include_all_below:
-            return list(reversed(self.world_facts))
-        relevant = [f for f in self.world_facts if f.location is None or f.location == location]
-        return list(reversed(relevant))[:scoped_cap]
 
     def connections_from(self, location: str) -> dict[str, str]:
         """Known directional links out of a location ({direction: place})."""
@@ -941,39 +834,6 @@ class EngineState:
     def find_front(self, front_id: str) -> "Front | None":
         key = (front_id or "").strip().lower()
         return next((f for f in self.fronts if f.id == key), None)
-
-    # ── consolidation (ledger compaction) ──
-    # Applied only when it genuinely shrinks the batch, or nothing changes: a
-    # compaction that loses ground truth is worse than a long ledger.
-
-    def apply_fact_consolidation(self, batch_size: int, merged: list) -> bool:
-        """Replace the OLDEST batch_size world facts with the merged rewrite
-        (each item carrying .text/.location). Refused unless the result is
-        strictly smaller and non-empty. Merged lines keep the batch's oldest
-        turn stamp - they are still the deep past."""
-        if not merged or batch_size <= 0 or len(merged) >= batch_size \
-                or len(self.world_facts) < batch_size:
-            return False
-        oldest_turn = self.world_facts[0].turn
-        keep = self.world_facts[batch_size:]
-        new = [WorldFact(text=(m.text or "").strip(),
-                         location=(m.location or None), turn=oldest_turn)
-               for m in merged if (m.text or "").strip()]
-        if not new or len(new) >= batch_size:
-            return False
-        self.world_facts = new + keep
-        return True
-
-    def apply_npc_consolidation(self, npc_id: str, batch_size: int,
-                                merged: list[str]) -> bool:
-        """Same contract for one NPC's oldest notes."""
-        rec = self.npcs.get(npc_id)
-        merged = [m.strip() for m in merged if (m or "").strip()]
-        if (rec is None or not merged or batch_size <= 0
-                or len(merged) >= batch_size or len(rec.facts) < batch_size):
-            return False
-        rec.facts = merged + rec.facts[batch_size:]
-        return True
 
     # Rumors: enough open at once to feel like a living grapevine, few enough
     # that each can matter. Resolved ones are history and get trimmed.
@@ -1136,38 +996,15 @@ class EngineState:
                 parts.append(f"{label}: {', '.join(shown)}{extra}")
         return " | ".join(parts) or "none yet"
 
-    def _arcs_index_string(self) -> str:
-        """A compact table of contents for the sealed past. The arcs' full text is NOT
-        injected — retrieval surfaces the relevant one — so this stays cheap however
-        long the campaign runs; it just tells the narrator what shape the past has.
-        Past a dozen chapters even the index is capped: the deep past stays reachable
-        through recall and /find, it just stops spending prompt every turn."""
-        if not self.arcs:
-            return ""
-        shown = self.arcs[-12:]
-        older = len(self.arcs) - len(shown)
-        prefix = f"({older} older chapters, reachable by memory) | " if older else ""
-        return prefix + " | ".join(
-            f"{i}. {a.title} (turns {a.turn_start}-{a.turn_end}, days {a.day_start}-{a.day_end})"
-            for i, a in enumerate(shown, older + 1)
-        )
-
     def to_prompt_string(self) -> str:
         time_label = self._time_label()
-        arcs_index = self._arcs_index_string()
-        arcs_line = f"\nEARLIER CHAPTERS: {arcs_index}" if arcs_index else ""
         conditions_line = ""
         if self.conditions:
             conditions_line = ("\nRIDING ON THEM (conditions - true until ended; weave them "
                                "into the story, and set condition_ended the very turn one is "
                                f"spent, cured, or lifted): {self._conditions_string()}")
-        threads_line = ""
-        if self.threads:
-            names = " | ".join(t.procedure_id.replace("-", " ") for t in self.threads)
-            threads_line = ("\nOPEN THREADS (longer undertakings in progress — keep them "
-                            f"alive in the world, step guidance arrives when one is touched): {names}")
         return f"""PLAYER: {self.player.name} | {self.player.background}
-WORLD / SETTING: {self.player.setting or "default — grounded low-to-mid fantasy"}
+WORLD / SETTING: {self.player.setting or DEFAULT_SETTING}
 LOCATION: {self.location}
 ACTIVE NPC: {self._active_npc_name()}
 TIME: {time_label} (day {self.day}, {self.season_label()})
@@ -1180,8 +1017,9 @@ ACTIVE EFFECTS: {self._effects_string()}
 EARNED (permanent — let these colour how they act and how people treat them): {self._advancements_string()}
 CAN DO (established by the story; what they may credibly attempt, and anything not here they cannot): {self._capabilities_string()}
 ACTIVE QUESTS: {self._quests_string()}
-PLAYER'S CHOSEN TONE: {self.player.tone}
-TURN: {self.session_turn}{conditions_line}{threads_line}{arcs_line}"""
+PLAYER'S CHOSEN TONE: {self.player.tone or DEFAULT_TONE}
+CAMPAIGN NOTES: {self.player.notes or "none"}
+TURN: {self.session_turn}{conditions_line}"""
 
 
     # A 365-day year in four seasons (spring gets the leap-ish extra day). Real-year

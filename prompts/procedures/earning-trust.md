@@ -1,3 +1,5 @@
+<!-- [TODO] Current-engine reference only. Do not wire into the target architecture. -->
+
 # earning-trust
 order: sequence
 cues: win her over, win him over, win them over, earn her trust, earn his trust, earn their trust, gain their trust, get close to, make amends, court her, court him, woo, mend things with, make it right with

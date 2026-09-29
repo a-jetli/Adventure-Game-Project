@@ -7,9 +7,8 @@ UI (now `legacy/ui.py`) in the Textual port. It imports no UI toolkit.
 
 `compute_highlight_spans` returns spans in **application order**; callers fill a
 per-position map with first-wins precedence (earlier spans claim a character before
-later ones), which reproduces the original pygame behavior exactly: the dynamic
-categories (name → location → item → descriptor → npc) win over the static keyword
-groups, and within a category list order decides ties.
+later ones): the tracked entities (name → location → item → descriptor → npc) win
+over directions, and within a category list order decides ties.
 """
 
 from __future__ import annotations
@@ -29,45 +28,33 @@ ROLE_INTERACT = "interact"    # usable features
 ROLE_DIRECTION = "direction"  # compass headings
 ROLE_NATURE = "nature"        # terrain / weather
 
-# Static keyword groups, applied after the dynamic categories. Order is precedence:
-# earlier groups win a character over later ones (and all lose to name/location/
-# item/descriptor/npc). Word lists are verbatim from the original pygame
-# `_build_highlights`.
-KEYWORD_GROUPS: list[tuple[str, list[str]]] = [
-    (ROLE_DANGER, [
-        "blood", "bloody", "wound", "wounded", "wounds", "danger", "dangerous",
-        "threat", "ambush", "attack", "attacks", "hostile", "deadly", "dead",
-        "death", "corpse", "kill", "killed", "slain", "slay", "blade", "sword",
-        "dagger", "knife", "axe", "spear", "arrow", "bow", "poison", "venom",
-        "scream", "screams", "scar", "scarred", "fire", "flame", "flames", "burning",
-    ]),
-    (ROLE_MAGIC, [
-        "magic", "magical", "spell", "spells", "rune", "runes", "enchanted",
-        "enchantment", "arcane", "sorcery", "sorcerer", "witch", "wizard", "mage",
-        "curse", "cursed", "ritual", "sigil", "ward", "glyph", "conjure", "summon",
-        "hex", "relic", "talisman", "amulet", "charm",
-    ]),
-    (ROLE_TIME, [
-        "dawn", "daybreak", "sunrise", "morning", "midday", "noon", "afternoon",
-        "dusk", "twilight", "sunset", "evening", "nightfall", "night", "midnight",
-        "moon", "moonlight", "moonlit", "starlight", "candlelight", "torchlight",
-    ]),
-    (ROLE_INTERACT, [
-        "door", "doors", "gate", "gates", "lever", "switch", "altar", "statue",
-        "chest", "bridge", "stairs", "staircase", "ladder", "well", "lock", "key",
-        "handle", "rope", "trapdoor", "hatch", "shrine", "pedestal", "mechanism", "latch",
-    ]),
-    (ROLE_DIRECTION, [
-        "north", "south", "east", "west", "northeast", "northwest", "southeast",
-        "southwest", "northward", "southward", "eastward", "westward",
-    ]),
-    (ROLE_NATURE, [
-        "forest", "woods", "tree", "trees", "river", "stream", "creek", "mountain",
-        "mountains", "hill", "hills", "rain", "snow", "wind", "fog", "mist", "mud",
-        "moss", "storm", "thunder", "lightning", "sea", "ocean", "lake", "swamp",
-        "marsh", "meadow", "valley", "cliff", "field", "grass", "roots",
-    ]),
-]
+# Only two kinds of span are emitted now: tracked, inspectable ENTITIES (the player,
+# places, items, people, and dim descriptors drawn from place names) and compass
+# DIRECTIONS. The old generic keyword groups (danger/magic/nature/time/interact) were
+# dropped on purpose: highlighting every "knife" or "door" was noise and produced
+# partial-word artifacts ("hoop knife" lit only "knife"). Highlighted now means
+# "something you can inspect" - a real game object - plus directions for navigation.
+# The ROLE_* constants above stay defined because the TUI maps them to colours; the
+# dropped ones simply never appear in the output anymore.
+
+# A direction, optionally trailing a navigation noun, so "west road" / "north gate"
+# highlight as ONE span instead of just the bare compass word. Kept deliberately tight:
+# a small navigation-noun set, and only when it directly follows the heading.
+_DIRECTION_WORDS = (
+    "north", "south", "east", "west", "northeast", "northwest", "southeast",
+    "southwest", "northward", "southward", "eastward", "westward",
+)
+_DIRECTION_NOUNS = (
+    "road", "roads", "path", "paths", "gate", "gates", "gatehouse", "way", "ways",
+    "lane", "lanes", "track", "tracks", "trail", "trails", "bridge", "bridges",
+    "stair", "stairs", "steps", "wall", "walls", "hedge", "quarter", "quarters",
+    "quay", "dock", "docks", "pier", "ridge", "hall", "passage", "tunnel", "run",
+)
+_DIRECTION_RE = re.compile(
+    r"\b(?:" + "|".join(_DIRECTION_WORDS) + r")(?:\s+(?:"
+    + "|".join(_DIRECTION_NOUNS) + r"))?\b",
+    re.IGNORECASE,
+)
 
 _DESCRIPTOR_STOPWORDS = {
     "the", "a", "an", "and", "or", "of", "to", "at", "in", "on", "by", "for", "with", "from",
@@ -131,9 +118,10 @@ def compute_highlight_spans(
             continue
         for m in re.finditer(re.escape(npc), text, re.IGNORECASE):
             spans.append((m.start(), m.end(), ROLE_NPC, npc.lower()))
-    for role, words in KEYWORD_GROUPS:
-        for keyword in words:
-            for m in re.finditer(rf"\b{re.escape(keyword)}\b", text, re.IGNORECASE):
-                spans.append((m.start(), m.end(), role, None))
+    # Directions last: added after the entity spans so a named place that happens to
+    # start with a heading ("West Bridge") is claimed by its location span first
+    # (first-wins per character), while a bare "west road" is claimed whole here.
+    for m in _DIRECTION_RE.finditer(text):
+        spans.append((m.start(), m.end(), ROLE_DIRECTION, None))
 
     return spans

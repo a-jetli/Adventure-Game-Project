@@ -1,3 +1,5 @@
+<!-- [TODO] Current-engine reference only. Do not wire into the target architecture. -->
+
 # learning-a-skill
 order: sequence
 cues: learn, teach, train, apprentice, study under, study with, lesson, practice, practise, drill, rehearse, tutor, instruct, take me on, show me how, mentor

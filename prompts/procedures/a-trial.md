@@ -1,3 +1,5 @@
+<!-- [TODO] Current-engine reference only. Do not wire into the target architecture. -->
+
 # a-trial
 order: sequence
 rarity: rare

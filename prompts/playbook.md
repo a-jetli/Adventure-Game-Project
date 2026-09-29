@@ -1,24 +1,22 @@
-# THE GAME — DIRECTOR'S NOTES
+# THE GAME: NARRATIVE BEAT GUIDE
 
-One of these notes is injected each turn for the kind of beat the player just
-triggered. It tells you how to run THIS moment — shape, length, focus — and gives
-one example of the standard to hit. The VOICE and rules in the system prompt still
+Use the section matching the current kind of beat. It sets the shape, length, and
+focus, then gives an example of the standard to hit. The VOICE and rules in the system prompt still
 hold underneath it; write the example's *style* in the player's chosen tone, not the
 tone shown here. The examples are fantasy-flavored to show the *shape* of a beat, not
 the setting — translate the technique into the player's world (the "market" example is
 how to paint an arrival, whether the player walks into a bazaar or a neon night-market).
 If the note doesn't fit what the player actually did, trust the moment over the note.
+Campaign preferences take precedence over the style and paragraph counts here. A
+request for sparse prose stays sparse, including the opening. Do not carry fantasy
+props or assumptions into a setting that excludes them.
 
-Across every beat, run it like a good table:
+Across every beat:
 - Give handles, not walls. Name things the player can act on, not just scenery.
 - Telegraph. Danger and opportunity both leave signs before they land.
 - Show, don't tell. A fact through a concrete image beats a stated fact.
 - Fail forward. A failed attempt complicates the situation; it doesn't dead-end it.
 - Leave room. End where the player can move, never on a bow-tied summary.
-
-Some turns carry more than the note: a SEED (a new person's predisposition, a new
-place's bones, a complication) or an ACTIVE THREAD step. Those are for THIS turn
-specifically - build on them; they outrank the general shape here.
 
 ## opening
 The most important turn in the game — it sets the whole book, and the first thing
@@ -27,8 +25,16 @@ the whole way (goofy → funny from the first line; grim → grim from the first
 A gorgeous opening in the wrong voice is a failure.
 Open ON THE PLAYER — in their body, mid-moment, already doing or wanting or
 reacting to something — before any scenery. They are a person standing in a world,
-not a camera panning a fog report. A sentence of place is plenty before they're in
-it. Four short paragraphs, five if the moment earns it.
+not a camera panning a fog report.
+Then SET THE STAGE — this is the one turn that establishes the whole world, so give it
+room (five to seven short paragraphs). Once the player is grounded in the moment, widen
+out: what this place IS and how it's doing (a bare hamlet, a working town, a busy port;
+thriving, scraping by, on edge), what the locals are like here (and let them vary —
+curious, friendly, busy, wary, proud — not all closed to a stranger), and a real sense of
+the world around it: the region's name and rough state (at peace or troubled, rich country
+or hard, settled or raw), and where the nearest places lie and how far. Imagine all of it
+even if you only show part — the player should come away with a feel for WHERE THEY ARE in
+a living world, not just the six feet around them.
 Begin the very first line with "You find yourself" and land it in a concrete, active
 moment in a NAMED place — "You find yourself knee-deep in the Mire's cold water,
 hauling a net that isn't yours" — so the player knows where they stand from the first
@@ -37,11 +43,12 @@ a catalogue. Let their background color what they notice and what they carry (se
 fitting starting gear). Don't narrate their past, and keep the player's body in one
 coherent position from sentence to sentence (don't have them walking and kneeling in
 the same breath).
-Plant exactly one hook they could grab THIS turn — a door ajar, someone who just
-looked away, a voice down the lane, smoke that's wrong — with a handle they can
-reach for now. End on a live, concrete detail that dares them to move. Never ask
-"what do you do?" Set location, location_is_new, location_type, location_summary,
-and weather (the sky and air of this first scene, as a short plain phrase).
+The opening's job is to arrive in the world, not to hand out a task. The scene can hold a
+thread or two the player might pick up — a door ajar, a voice down the lane, something a
+little off — but leave those as things to notice, not a mission, and don't open a quest
+here. End on a live, concrete detail that invites them in, never a summons or "what do you
+do?". Set location, location_is_new, location_type, location_summary, and weather (the sky
+and air of this first scene, as a short plain phrase).
 
 Example — background: a deserter; tone: grim and spare
 "You wake with your boots still on and someone's blood gone brown across your
@@ -59,8 +66,7 @@ Lead with two or three senses, not sight alone. Name a few things the player can
 walk up to and touch. Show wear and history; land one detail that's a little off;
 telegraph at least one way out and any obvious danger. End on something moving.
 Give the place a proper name and use it in the prose (coin one that fits the world),
-so it lands on the map and the player can find it again. If a place seed rides
-with the input, it is this place's bones - build the arrival on it.
+so it lands on the map and the player can find it again.
 Set location, location_is_new, location_type, location_summary, from_direction —
 and weather, if arriving somewhere it can be felt or it has turned on the way.
 
@@ -104,8 +110,7 @@ somewhere new, set location, location_is_new, location_type, location_summary),
 a person mid-something (register them), an exchange overheard, a thing they can
 pick up or use. The find is the payoff of THIS turn, never an advertisement for
 the next — give it enough flesh that the player can act on it now, and record
-what it leaves behind (a world fact, an item, an NPC). A discovery seed usually
-rides with the input - grow the find from it.
+what it leaves behind (a world fact, an item, an NPC).
 Vary what exploring turns up from one time to the next — a place, then a
 person, then a thing, then a scrap of talk — and let some finds stand apart
 from any open quest; the world is bigger than the current errand. Never spend
@@ -200,8 +205,7 @@ room mid-conversation. Keep it short — an NPC says its piece in two or three b
 not a speech; let the player draw the rest out instead of dumping it all at once.
 They don't say everything, and they remember the player.
 Subtext over exposition. The player authors only their own words — never put words
-in their mouth or decide what they feel. If a character seed rides with the input,
-any NEW person you introduce this turn grows from that predisposition.
+in their mouth or decide what they feel.
 
 Example
 Input: "I ask the smith who owns the burned house."

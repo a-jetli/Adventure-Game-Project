@@ -1,3 +1,5 @@
+<!-- [TODO] Current-engine reference only. Do not wire into the target architecture. -->
+
 # place
 
 > IF this turn lands somewhere genuinely new, build the place on this seed -

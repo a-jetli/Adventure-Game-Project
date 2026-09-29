@@ -6,19 +6,20 @@ setup which writes `.env` for you; no source changes required.
 """
 
 import os
-from dotenv import load_dotenv
+from pathlib import Path
+from dotenv import load_dotenv, set_key
 from openai import OpenAI
 
-ENV_PATH = ".env"
+ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 _PLACEHOLDER_KEYS = {"", "your-api-key-here", "your-key-here", "sk-..."}
 
 # Module globals, (re)populated by _read_env(). Other modules should read these
 # off the `config` module (e.g. config.MODEL_NARRATIVE) so reload() takes effect.
 API_KEY = None
 BASE_URL = None
-MODEL_NARRATIVE = "gpt-5.6-luna"
-MODEL_SUMMARY = "gpt-5.6-luna"
-REASONING_EFFORT = "low"
+MODEL_NARRATIVE = "gpt-6-luna"
+MODEL_SUMMARY = "gpt-6-luna"
+REASONING_EFFORT = "medium"
 UI_THEME = "dark"
 # Player-arranged sidebar card order (comma list of card ids); "" = the default.
 UI_SIDEBAR_ORDER = ""
@@ -35,11 +36,16 @@ UI_TYPEWRITER_CPS = 80
 def _read_env():
     global API_KEY, BASE_URL, MODEL_NARRATIVE, MODEL_SUMMARY, REASONING_EFFORT, UI_THEME
     global UI_MAX_FPS, UI_TYPEWRITER_CPS, UI_SIDEBAR_ORDER
-    API_KEY = os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
+    API_KEY = None
+    for name in ("LLM_API_KEY", "OPENAI_API_KEY"):
+        value = os.getenv(name, "").strip()
+        if value not in _PLACEHOLDER_KEYS:
+            API_KEY = value
+            break
     BASE_URL = os.getenv("LLM_BASE_URL") or None
-    MODEL_NARRATIVE = os.getenv("MODEL_NARRATIVE", "gpt-5.6-luna")
-    MODEL_SUMMARY = os.getenv("MODEL_SUMMARY", "gpt-5.6-luna")
-    REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT", "low")
+    MODEL_NARRATIVE = os.getenv("MODEL_NARRATIVE", "gpt-6-luna")
+    MODEL_SUMMARY = os.getenv("MODEL_SUMMARY", "gpt-6-luna")
+    REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT", "medium")
     UI_THEME = os.getenv("UI_THEME", "dark")
     UI_SIDEBAR_ORDER = os.getenv("UI_SIDEBAR_ORDER", "")
     try:
@@ -53,13 +59,13 @@ def _read_env():
 
 
 # Load .env here so config is correct no matter which entry point imports it.
-load_dotenv()
+load_dotenv(ENV_PATH)
 _read_env()
 
 
 def reload():
     """Re-read .env (used after first-run setup writes it)."""
-    load_dotenv(override=True)
+    load_dotenv(ENV_PATH, override=True)
     _read_env()
 
 
@@ -76,7 +82,7 @@ def reasoning_kwargs(effort: str | None = None) -> dict:
     ""), so only that gates the param out. Pass `effort` to request a level for ONE
     call - e.g. "none" (reasoning off) on pure summarization, where reasoning tokens
     would only add cost, latency, and (on a tight max_completion_tokens budget) risk
-    eating the output. GPT-5.6-class levels: none / low / medium / high / xhigh / max.
+    eating the output. GPT-6 Luna levels: none / low / medium / high / xhigh / max.
     This is reasoning DEPTH only - it never touches the priority/low-latency service
     tier (that ~2x's cost and stays off; it would belong on the narrative call, if
     anywhere, not on background work)."""
@@ -101,9 +107,9 @@ PROVIDER_PRESETS = {
     "openai": {
         "label": "OpenAI",
         "LLM_BASE_URL": "",
-        "MODEL_NARRATIVE": "gpt-5.6-luna",
-        "MODEL_SUMMARY": "gpt-5.6-luna",
-        "LLM_REASONING_EFFORT": "low",
+        "MODEL_NARRATIVE": "gpt-6-luna",
+        "MODEL_SUMMARY": "gpt-6-luna",
+        "LLM_REASONING_EFFORT": "medium",
     },
     "gemini": {
         "label": "Google Gemini",
@@ -130,23 +136,12 @@ PROVIDER_PRESETS = {
 
 
 def write_env(updates: dict):
-    """Merge key=value updates into .env, preserving existing lines/comments."""
-    lines = []
-    if os.path.exists(ENV_PATH):
-        with open(ENV_PATH, "r", encoding="utf-8") as f:
-            lines = f.read().splitlines()
-    out, seen = [], set()
-    for line in lines:
-        s = line.strip()
-        if s and not s.startswith("#") and "=" in s:
-            k = s.split("=", 1)[0].strip()
-            if k in updates:
-                out.append(f"{k}={updates[k]}")
-                seen.add(k)
-                continue
-        out.append(line)
-    for k, v in updates.items():
-        if k not in seen:
-            out.append(f"{k}={v}")
-    with open(ENV_PATH, "w", encoding="utf-8") as f:
-        f.write("\n".join(out) + "\n")
+    """Update the project .env using dotenv's quoting and file replacement."""
+    fd = os.open(ENV_PATH, os.O_WRONLY | os.O_CREAT, 0o600)
+    os.close(fd)
+    if os.name != "nt":
+        os.chmod(ENV_PATH, 0o600)
+    for name, value in updates.items():
+        set_key(str(ENV_PATH), name, str(value), quote_mode="always")
+    if os.name != "nt":
+        os.chmod(ENV_PATH, 0o600)

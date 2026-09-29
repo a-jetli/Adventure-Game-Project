@@ -1,3 +1,5 @@
+<!-- [TODO] Current-engine reference only. Do not wire into the target architecture. -->
+
 # discovery
 
 > The player is exploring with no target: the find is the payoff of THIS turn,

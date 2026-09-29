@@ -11,57 +11,53 @@ lives in `legacy/`, where `legacy/game_ui.py:main()` holds the only pygame-aware
 code (window + 60-FPS loop).
 """
 
-import copy
 import os
-import queue
 import random
 import threading
 import time
+from openai import RateLimitError
 from game import config
-from game.engine import EngineState, PlayerCharacter
+from game.engine import EngineState, PlayerCharacter, DEFAULT_SETTING, DEFAULT_TONE
 from game.stats import SessionStats
 from game import logs   # for the live data-root paths (GAME_DATA_DIR-aware)
 from game.logs import (
-    init_logs, write_world_seed, process_response,
-    save_session, save_game, load_game, state_from_dict, _state_to_dict,
+    init_logs, save_game, load_game, _state_to_dict, state_from_dict,
     list_saves, delete_save,
-    format_character_sheet, export_character, list_characters, parse_character_sheet,
-    list_templates, load_sheet_source,
+    format_character_sheet,
 )
 from game.uikit import PAUSE_SENTINEL, GameUIProtocol
 from game.combat import CombatInterface, run_combat
 from game.game_logic import (
-    handle_local_command, call_llm, update_synopsis, maybe_seal_arc, load_system_prompt,
-    format_inventory_display, generate_recap, SEED_INSTRUCTION, _disposition_word,
+    handle_local_command, call_llm, load_system_prompt,
+    format_inventory_display, SEED_INSTRUCTION, _disposition_word,
     format_npc_directory, format_world_map, format_world_chronicle, format_quest_log,
-    format_search, write_journal_chapter, run_world_tick, apply_world_tick,
-    run_adjudication, run_manifest, run_consolidation, classify_situation,
+    run_adjudication, classify_situation,
     PLAY_AS_ACTION,
 )
-from game import director
+from game.memory import CampaignStore, MemoryValidationError
+from game.schema import NarratorMemoryProposals
+from game.session import GameSession
+
+# Optional debug/judging tooling (see the top-level debugging/ package). Imported
+# defensively so game/ stays self-contained and runnable if debugging/ is stripped:
+# a null stand-in makes every trace call a no-op in that case.
+try:
+    from debugging import trace
+except ImportError:
+    class _NoTrace:
+        def active(self):
+            return False
+
+        def __getattr__(self, _):
+            return lambda *a, **k: None
+    trace = _NoTrace()
 
 
 session_stats = SessionStats()
 
-# The background chronicler writes a journal chapter on a soft cadence (every
-# CHRONICLE_EVERY turns) OR sooner when a significant event lands, but never
-# closer together than CHRONICLE_MIN_GAP turns — so the diary reads continuously
-# without clustering or costing a call every turn.
-CHRONICLE_EVERY = 6
-CHRONICLE_MIN_GAP = 3
-
-# The offscreen world-director advances existing threads on a soft cadence or when
-# time passes (long travel / rest), never closer than WORLD_TICK_MIN_GAP turns.
-WORLD_TICK_EVERY = 8
-WORLD_TICK_MIN_GAP = 4
-
-# Ledger compaction: at most one background merge per this many turns, and only
-# once a ledger has genuinely grown long. Keeps decades-old ledgers tight without
-# ever touching the recent past (only the OLDEST stretch is merged).
-CONSOLIDATE_EVERY = 20
-WORLD_FACTS_SOFT_CAP = 45   # facts before the world ledger gets compacted
-NPC_FACTS_SOFT_CAP = 12     # notes before one person's sheet gets compacted
-
+def _trace_path(slot: str) -> str:
+    """Per-slot trace file for a logged save, namespaced by slot so no cross-save bleed."""
+    return os.path.join(logs.DIAGNOSTICS_DIR, "traces", logs._slugify(slot) + ".md")
 
 DEBUG_LOCK = threading.RLock()
 
@@ -84,8 +80,6 @@ def _debug_log(turn: int, player_input: str, narrative: str):
             f.write(f"\n--- Turn {turn} ---\n")
             f.write(f"INPUT: {player_input}\n")
             f.write(f"OUTPUT: {narrative}\n")
-
-
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -124,7 +118,6 @@ def _known_places(state: EngineState) -> list[str]:
     yet still highlights and shows a tooltip."""
     places = set(state.visited_locations)
     places.update(state.location_descriptions.keys())
-    places.update(f.location for f in state.world_facts if f.location)
     for src, edges in state.location_graph.items():
         places.add(src)
         places.update(edges.values())
@@ -133,10 +126,8 @@ def _known_places(state: EngineState) -> list[str]:
     return sorted(p for p in places if p)
 
 
-def _entity_info_for_ui(state: EngineState) -> dict[str, str]:
-    """Detail text for the highlighted entities, drawn from live engine state — who
-    someone is, where a place connects, what an item is. The pygame UI shows it as a
-    hover tooltip; the Textual UI shows it in the Inspect card."""
+def _entity_info_for_ui(state: EngineState, store=None) -> dict[str, str]:
+    """Inspect descriptions from saved engine records plus player-known world facts."""
     info: dict[str, str] = {}
 
     if state.player.name:
@@ -148,10 +139,10 @@ def _entity_info_for_ui(state: EngineState) -> dict[str, str]:
         tags = [t for t in (rec.role, rec.temperament, _disposition_word(rec.disposition)) if t]
         head = f"{rec.name} — {', '.join(tags)}" if tags else rec.name
         body = []
+        if rec.description:
+            body.append(rec.description)
         if rec.location:
             body.append(f"Last known at {rec.location}.")
-        if rec.facts:
-            body.append(rec.facts[-1])
         info[rec.name] = head + ("\n" + " ".join(body) if body else "")
 
     # incoming edges (dest -> how you'd approach it), so even an unvisited
@@ -172,9 +163,6 @@ def _entity_info_for_ui(state: EngineState) -> dict[str, str]:
         elif place in incoming:
             src, d = incoming[place]
             lines.append(f"Lies {d} of {src}.")
-        facts = [f.text for f in state.world_facts if f.location == place]
-        if facts:
-            lines.append(" ".join(facts[-2:]))
         info[place] = place + ("\n" + "\n".join(lines) if lines else "")
 
     for w in state.weapons:
@@ -187,10 +175,25 @@ def _entity_info_for_ui(state: EngineState) -> dict[str, str]:
     for t in state.trinkets:
         info[t.name] = t.name + (f"\n{t.description}" if t.description else "")
 
+    if store is not None:
+        facts = store.known_facts()
+        for kind, name, alias in (
+            [("person", rec.name, rec.id) for rec in state.npcs.values()]
+            + [("location", name, name) for name in _known_places(state)]
+        ):
+            entity_id = store.resolve_alias(alias, kind=kind)
+            if entity_id is None:
+                entity_id = store.resolve_alias(name, kind=kind)
+            notes = [f for f in facts if f["subject_id"] == entity_id][:2]
+            if name in info and notes:
+                info[name] += "\n" + "\n".join(
+                    f["text"] + (" [disputed]" if f["status"] == "disputed" else "")
+                    for f in notes
+                )
     return info
 
 
-def _refresh_ui(ui: GameUIProtocol, state: EngineState):
+def _refresh_ui(ui: GameUIProtocol, state: EngineState, store=None):
     """Push current engine state into the highlight context, the entity detail
     (a hover tooltip in pygame, the Inspect card in Textual), and the persistent
     status bar. Called whenever state changes."""
@@ -199,19 +202,18 @@ def _refresh_ui(ui: GameUIProtocol, state: EngineState):
         _known_places(state),
         _all_items_for_ui(state),
         _known_npcs_for_ui(state),
-        info=_entity_info_for_ui(state),
+        info=_entity_info_for_ui(state, store),
     )
     ui.set_status(
         state.hp, state.max_hp, state.location, state._time_label(),
         state.equipped_weapon.name, state.equipped_armor.name,
     )
-    # Active objectives for the sidebar journal card (Textual renders it; pygame no-ops).
+    # Active objectives for the sidebar quest card.
     ui.set_quests([
         (q.title, (q.stages[-1] if q.stages else q.description))
         for q in state.quests if q.status == "active"
     ])
-    # The sidebar scene: sky/day/weather/purse plus who's here, the ways out, and
-    # the latest journal chapter. Optional the same way set_quests is on pygame:
+    # The sidebar scene: day/weather/purse plus who's here and the ways out.
     # gated so older front-ends need no change.
     if hasattr(ui, "set_world_state"):
         buffs = state._effects_string()
@@ -225,12 +227,10 @@ def _refresh_ui(ui: GameUIProtocol, state: EngineState):
             people=[(rec.label, _disposition_word(rec.disposition))
                     for rec in state.npcs_at(state.location)],
             exits=list(state.connections_from(state.location).items()),
-            chapter=(state.journal[-1].get("title", "") if state.journal else ""),
         ))
 
 
 # ── local commands ────────────────────────────────────────────────────────────
-
 
 
 # ── opening menu ──────────────────────────────────────────────────────────────
@@ -255,13 +255,10 @@ def _unique_slot(name: str) -> str:
     """A save-slot name derived from the character name, avoiding collisions
     with existing slots."""
     base = (name or "adventurer").strip() or "adventurer"
-    existing = {s["slot"] for s in list_saves()}
-    from game.logs import _slugify
-    slug = _slugify(base)
-    if slug not in existing:
+    if not os.path.exists(logs._slot_path(base)):
         return base
     n = 2
-    while _slugify(f"{base} {n}") in existing:
+    while os.path.exists(logs._slot_path(f"{base} {n}")):
         n += 1
     return f"{base} {n}"
 
@@ -304,8 +301,8 @@ def run_setup(ui: GameUIProtocol, forced: bool = False) -> bool:
         ui.add_system(
             "Welcome. Before you can play, the game needs an API key for the model "
             "that narrates the world.\nYou can use OpenAI or any OpenAI-compatible "
-            "provider. Your key is written to a local .env file and never leaves "
-            "this machine."
+            "provider. Your key is saved in a local .env file and sent to your "
+            "chosen provider to authenticate requests."
         )
     preset_key = ui.show_menu(
         "Choose a provider",
@@ -316,13 +313,9 @@ def run_setup(ui: GameUIProtocol, forced: bool = False) -> bool:
         return not config.needs_setup()
     preset = config.PROVIDER_PRESETS[preset_key]
 
-    ui.add_system(
-        f"{preset['label']} selected. Paste your API key and press Enter "
-        "(for a local model with no key, just press Enter)."
-    )
-    key = ui.get_input(allow_empty=True)
-    if not ui.running:
-        return False
+    key = ui.read_api_key()
+    if key is None or not ui.running:
+        return not config.needs_setup()
     key = key.strip()
     if not key and preset_key != "ollama":
         ui.add_system("No key entered. You can set one later from Settings.")
@@ -348,11 +341,11 @@ COMMANDS_HELP = (
     "Type anything to act — talk, move, fight, search. New here? Try /tutorial.\n"
     "Quick read-outs:\n"
     "  /inventory · /hp · /coin · /time · /weather · /location · /map\n"
-    "  /quests · /threads · /rumors · /people · /chronicle · /recap · /find [word]\n"
+    "  /quests · /rumors · /people · /chronicle\n"
     "Do things:\n"
-    "  /use [item] · /equip [item] · /read [doc] · /save [name] · /undo · /retry\n"
+    "  /use [item] · /equip [item] · /read [doc] · /save [name]\n"
     "Other:\n"
-    "  /sheet · /load · /tutorial · /journal · /settings · /theme · /help · /quit\n"
+    "  /sheet · /load · /tutorial · /settings · /theme · /help · /quit\n"
     "Names, places and items are colour-coded — pick one from the Inspect card in the\n"
     "sidebar to read what it is. Press any key to skip the typewriter; scroll to read\n"
     "back. Esc pauses / backs out of menus."
@@ -368,16 +361,15 @@ TUTORIAL_PAGES = [
         "\"I draw my knife and charge\". There's no fixed list for actions; try anything.\n"
         "The world answers honestly and REMEMBERS — the people you meet, the places you\n"
         "go, and what you do all persist and come back later.\n"
-        "You set the telling: the New character screen asks a name, then optional\n"
-        "background, setting, and tone (the voice the whole story is written in —\n"
-        "\"grim and spare\", \"wry and warm\"). Only the name is required. You can also\n"
-        "start from a bundled character or import a sheet — see \"Your character\" below."
+        "The Your story screen has free-text fields for name, background, setting,\n"
+        "tone, and extra notes. All are optional. Gray examples aren't submitted.\n"
+        "A blank setting means medieval fantasy. No class or preset character is chosen."
     )),
     ("Reading the screen", (
         "Top bar: your HP, where you are, the day and hour, your purse, and your gear\n"
         "— always visible.\n"
-        "The right sidebar: the World card (with a little sky where the sun and moon\n"
-        "cross by the hour and the weather draws itself in), who's here, the ways out,\n"
+        "The right sidebar: World shows the place, time, and weather. Inspect sits\n"
+        "just below it, followed by who's here, the ways out,\n"
         "your quests, an Inspect list, and the commands. Highlighted words are things\n"
         "the world is tracking; pick one from Inspect to read what it is.\n"
         "The sidebar is yours to arrange: click a card's header and press Ctrl+↑/↓\n"
@@ -390,54 +382,33 @@ TUTORIAL_PAGES = [
         "  /inventory  what you're carrying      /map        places you've been + links\n"
         "  /hp         your health               /people     who you've met & how they feel\n"
         "  /coin       your purse                /chronicle  what you've changed in the world\n"
-        "  /time       day, hour & season        /recap      the story so far\n"
-        "  /weather    the sky right now         /find [w]   search everything remembered\n"
+        "  /time       day, hour & season        /weather    the sky right now\n"
         "  /location   where you are             /quests     your active objectives\n"
-        "  /threads    longer undertakings in motion (an apprenticeship, a job,\n"
-        "              an investigation) — /threads drop [n] abandons one\n"
         "  /rumors     talk you've heard — some of it true   /read [doc]  reread any\n"
         "              letter, notice, or paper you carry\n"
-        "Act on your gear:   /use [item]    ·    /equip [item]\n"
-        "Second thoughts:    /undo  rewinds the last turn   ·   /retry  replays it"
+        "Act on your gear:   /use [item]    ·    /equip [item]"
     )),
-    ("Your journey & saves", (
-        "/journal opens your journey so far — story, quests, people, places, and the\n"
-        "world chronicle, all in one place.\n"
-        "The game autosaves every turn; /save [name] writes an extra checkpoint and\n"
-        "/load jumps to any save mid-game."
-    )),
-    ("Undertakings", (
-        "Some things can't be done in a day: apprenticing under someone, working a\n"
-        "paid job, getting to the bottom of a mystery, earning a place in a guild or\n"
-        "crew. When you take one on, the game tracks it as an undertaking — it moves\n"
-        "step by honest step across sessions, and the world remembers where you left\n"
-        "it. Nothing is announced but the start and the end; /threads shows where\n"
-        "each one stands, and /threads drop [n] walks away from one. Seeing an\n"
-        "undertaking through can teach your character something real — a craft, a\n"
-        "working, a standing — that shows up in /sheet and travels with them."
+    ("Saves", (
+        "The game autosaves every turn. /save [name] writes an extra campaign copy,\n"
+        "and /load jumps to any save mid-game."
     )),
     ("Your character", (
-        "The New character screen offers three ways to begin: fill it in yourself\n"
-        "(name plus optional background, setting, and tone), start from a bundled\n"
-        "example and tweak it, or import a sheet — paste one in or give a path to a\n"
-        "  .md file. A sheet is a simple markdown file: who your character is, their\n"
-        "voice, their past deeds, and (optionally) exact stats and gear.\n"
+        "The Your story screen lets you start from scratch\n"
+        "with your own name, background, setting, tone, and notes. Describe any\n"
+        "starting gear in your background. There's no class picker or sheet import.\n"
         "You also earn things by playing — a skill you've honed, a reputation you've\n"
         "picked up, or a mark a bad beating left on you. They come from what you\n"
         "actually did, colour how the story treats you, and are never announced.\n"
         "The world can also hang temporary things on you — a fever, a curse, a\n"
         "blessing with one use in it. /hp shows what's riding on you; the story\n"
         "clears it when it's spent, cured, or lifted.\n"
-        "/sheet shows your current character; /sheet export writes it to a file under\n"
-        "logs/characters/ that you can hand-edit and import into a NEW campaign — the\n"
-        "character travels (gear, purse, deeds, and what they've earned); the world\n"
-        "always starts fresh."
+        "/sheet shows your current character without exporting a file."
     )),
     ("Settings & control", (
-        "Esc pauses the game (Resume / Journal / Settings / Save & main menu /\n"
+        "Esc pauses the game (Resume / Load a save / Settings / Save & main menu /\n"
         "Save & quit) and backs you out of any menu.\n"
         "  /settings   provider, theme, text speed\n"
-        "  /theme      seven looks, from Daybook to Neon Rain\n"
+        "  /theme      choose a color theme\n"
         "  /help       the short command list      /quit   save and exit\n"
         "Up/Down arrows in the input box recall what you typed before.\n"
         "In a fight you get buttons: Attack, Act, Brace, Use Item, Flee. Each enemy\n"
@@ -477,6 +448,31 @@ def show_tutorial(ui: GameUIProtocol):
             break
 
 
+def _apply_theme(ui: GameUIProtocol, key: str) -> None:
+    """Set a theme live and persist it. Shared by the picker and `/theme <name>`."""
+    from game import palette
+    ui.set_theme(key)
+    ui.rehighlight_all()  # recolour accents on text already on screen
+    config.write_env({"UI_THEME": key})
+    ui.add_system(f"Theme set to {palette.THEME_LABELS[key]}.")
+
+
+def _resolve_theme(arg: str) -> str | None:
+    """Map a typed theme name to a theme key: an exact key, else a case-insensitive
+    prefix of the key or a word in its label ("light", "daybook", "neon" all resolve).
+    Returns None when nothing matches. First match wins on an ambiguous prefix."""
+    from game import palette
+    a = (arg or "").strip().lower()
+    if not a:
+        return None
+    if a in palette.THEMES:
+        return a
+    for k, label in palette.THEME_LABELS.items():
+        if k.startswith(a) or label.lower().startswith(a) or a in label.lower():
+            return k
+    return None
+
+
 def _theme_picker(ui: GameUIProtocol):
     """Pick a colour theme; applies live and persists to .env. Front-ends that can
     preview (the TUI repaints the whole app as you browse) expose pick_theme; any
@@ -494,10 +490,7 @@ def _theme_picker(ui: GameUIProtocol):
         options.append(("Back", "__back__"))
         choice = ui.show_menu("Theme", options, subtitle="Pick a colour theme.")
     if choice in palette.THEMES and choice != current:
-        ui.set_theme(choice)
-        ui.rehighlight_all()  # recolour accents on text already on screen
-        config.write_env({"UI_THEME": choice})
-        ui.add_system(f"Theme set to {palette.THEME_LABELS[choice]}.")
+        _apply_theme(ui, choice)
 
 
 def _text_speed_picker(ui: GameUIProtocol):
@@ -539,43 +532,6 @@ def settings_menu(ui: GameUIProtocol):
             run_setup(ui)
 
 
-def _journal_story(state: EngineState) -> str:
-    """The Story section body: the chronicler's diary chapters if any have been
-    written, otherwise the running synopsis as a fallback."""
-    if state.journal:
-        return "\n\n".join(f"— {ch['title']} —\n{ch['text']}" for ch in state.journal)
-    return state.synopsis.strip() or "It's early yet — your story has barely begun."
-
-
-def journal_menu(ui: GameUIProtocol, state: EngineState):
-    """The 'journey so far' — a browsable record of the run. Pick a section and
-    it's shown as a card. Reuses the same read-outs as the people/map/chronicle/
-    quests commands; the story spine is the running synopsis."""
-    sections = {
-        "story": lambda: "Story so far\n" + _journal_story(state),
-        "quests": lambda: format_quest_log(state),
-        "people": lambda: format_npc_directory(state),
-        "places": lambda: format_world_map(state),
-        "chronicle": lambda: format_world_chronicle(state),
-        "sheet": lambda: "Character sheet\n" + format_character_sheet(state),
-    }
-    choice = ui.show_menu(
-        "Journal",
-        [("Story so far", "story"),
-         ("Quests", "quests"),
-         ("People", "people"),
-         ("Places & map", "places"),
-         ("Chronicle", "chronicle"),
-         ("Character sheet", "sheet"),
-         ("Back", "__back__")],
-        subtitle="Your journey so far — pick a section to read.",
-    )
-    if choice in ("__back__", "quit", "exit", "") or not ui.running:
-        return
-    title, _, body = sections.get(choice, lambda: "")().partition("\n")
-    ui.add_panel(title, body)
-
-
 def _streaming_sink(ui: GameUIProtocol):
     """Build an on_delta callback that swaps the 'thinking' spinner for live
     narrative on the first streamed token. Returns (on_delta, streamed), where
@@ -593,8 +549,10 @@ def _streaming_sink(ui: GameUIProtocol):
     return on_delta, streamed
 
 
-def _call_turn(ui: GameUIProtocol, client, system_prompt, state, hot_context,
-               prompt_text, force_situation=None, attempts=2, director_plan=None):
+def _call_turn(ui: GameUIProtocol, client, system_prompt, state,
+               prompt_text, force_situation=None, attempts=2,
+               context=None, allow_context_request=True, stream=True,
+               prioritize_retrieved=False):
     """One narrative turn against the model, with retry and graceful failure — an
     API hiccup must never unwind the worker and close the game. Streams via
     _streaming_sink; if an error lands mid-stream the partial block is closed so
@@ -609,17 +567,20 @@ def _call_turn(ui: GameUIProtocol, client, system_prompt, state, hot_context,
             _sink(text)
 
         try:
-            response = call_llm(client, system_prompt, state, hot_context, prompt_text,
+            response = call_llm(client, system_prompt, state, prompt_text,
                                 config.MODEL_NARRATIVE, session_stats,
-                                force_situation=force_situation, on_delta=relay,
-                                director_plan=director_plan)
+                                force_situation=force_situation,
+                                on_delta=relay if stream else None,
+                                context=context,
+                                allow_context_request=allow_context_request,
+                                prioritize_retrieved=prioritize_retrieved)
             return response, streamed
-        except Exception:
+        except Exception as exc:
             if streamed[0]:  # close the dangling stream block
                 ui.end_narrative_stream("".join(received) + " —")
             if attempt + 1 < attempts:
                 ui.add_system("(the connection stutters — trying that again…)", instant=True)
-                time.sleep(1.2)
+                time.sleep(10.0 if isinstance(exc, RateLimitError) else 1.2)
                 ui.start_loading()
     ui.stop_loading()
     ui.add_system("The narrator couldn't be reached — the world holds its breath. "
@@ -642,8 +603,24 @@ def _announce_quests(ui: GameUIProtocol, state: EngineState, sc):
     ui.add_system(f"✦ Quest {'complete' if upd.status == 'completed' else 'failed'} — {title}")
 
 
-def _land_turn(ui: GameUIProtocol, state, response, streamed, pending_logs,
-               debug_label: str) -> None:
+def _combine_memory_proposals(*groups) -> NarratorMemoryProposals:
+    return NarratorMemoryProposals(
+        new_entities=[item for group in groups for item in group.new_entities],
+        aliases=[item for group in groups for item in group.aliases],
+        facts=[item for group in groups for item in group.facts],
+        hooks=[item for group in groups for item in group.hooks],
+        relations=[item for group in groups for item in group.relations],
+    )
+
+
+def _restore_state(state: EngineState, snapshot: dict) -> None:
+    restored, _ = state_from_dict(snapshot)
+    state.__dict__.clear()
+    state.__dict__.update(restored.__dict__)
+
+
+def _land_turn(ui: GameUIProtocol, state, response, streamed, debug_label: str,
+               counts_as_turn: bool = True) -> None:
     """Everything a surviving narrative response does to the world and the
     screen, in the one right order: apply the state changes, refresh the UI,
     close the stream (or render whole), banner any quest movement, debug-log,
@@ -651,7 +628,7 @@ def _land_turn(ui: GameUIProtocol, state, response, streamed, pending_logs,
     combat epilogues; callers keep their own hot-context line and save call,
     because those genuinely differ per path."""
     conditions_before = {c.name: c for c in state.conditions}
-    state.apply_state_changes(response.state_changes)
+    state.apply_state_changes(response.state_changes, counts_as_turn=counts_as_turn)
     _refresh_ui(ui, state)
     area_intro = response.state_changes.location_is_new
     if streamed[0]:
@@ -668,34 +645,10 @@ def _land_turn(ui: GameUIProtocol, state, response, streamed, pending_logs,
         if cond.name not in conditions_before:
             ui.add_system(f"✦ Something rides on you now — {cond.name} (/hp shows it)")
     _debug_log(state.session_turn, debug_label, response.narrative)
-    pending_logs.append((response, {
-        "session_turn": state.session_turn,
-        "location": state.location,
-        "time_label": state._time_label(),
-    }))
 
 
-def _announce_threads(ui: GameUIProtocol, outcome) -> None:
-    """Surface a thread's opening and closing as quiet banners — the same shape
-    as quest banners, and like them silent for every in-between step (the step
-    guidance shows in the prose, and /threads shows where things stand)."""
-    if outcome is None or not outcome.engaged:
-        return
-    label = outcome.engaged.replace("-", " ")
-    if outcome.completed:  # first: opened-and-done-in-one still reads as done
-        ui.add_system(f"✦ Seen through — {label}")
-    elif outcome.abandoned:
-        ui.add_system(f"✦ Let go — {label}")
-    elif outcome.opened:
-        ui.add_system(f"✦ An undertaking begins — {label} (/threads shows where it stands)")
-
-
-def _resume_session(ui: GameUIProtocol, client, state, hot_context):
-    """The 'welcome back' block shown whenever a save is opened (menu Load, the
-    pause menu's Load, or /load): status lines and the inventory card land
-    instantly (catching-up context), then the recap generates behind the spinner
-    and types out like narration — it's the first prose of the session, and it
-    reading like prose beats it appearing as a wall."""
+def _resume_session(ui: GameUIProtocol, client, state, recent_transcript):
+    """Show current authoritative state when a campaign is opened."""
     _refresh_ui(ui, state)
     ui.add_system(f"Welcome back, {state.player.name}. Day {state.day}, "
                   f"turn {state.session_turn}.", instant=True)
@@ -703,16 +656,9 @@ def _resume_session(ui: GameUIProtocol, client, state, hot_context):
     inv = format_inventory_display(state)
     inv_title, _, inv_body = inv.partition("\n")
     ui.add_panel(inv_title, inv_body)
-    ui.start_loading()
-    recap = generate_recap(client, state, hot_context, config.MODEL_SUMMARY, session_stats)
-    ui.stop_loading()
-    if recap:
-        ui.add_system("\nPreviously...", instant=True)
-        ui.add_narrative(recap)
 
 
-def _handle_defeat(ui: GameUIProtocol, client, system_prompt, state, hot_context,
-                   current_slot, pending_logs):
+def _handle_defeat(ui: GameUIProtocol, client, system_prompt, state, context, session):
     """Combat defeat is a setback, not a Game Over. The player survives at a sliver
     of HP; the LLM narrates the aftermath (captured, robbed, left for dead) on a
     forced 'defeat' beat, and the cost lands in state through the normal schema.
@@ -724,24 +670,34 @@ def _handle_defeat(ui: GameUIProtocol, client, system_prompt, state, hot_context
     _refresh_ui(ui, state)
     ui.start_loading()
     aftermath, streamed = _call_turn(
-        ui, client, system_prompt, state, hot_context[-10:],
-        "[You were defeated — narrate the aftermath]", force_situation="defeat")
+        ui, client, system_prompt, state,
+        "[You were defeated. Narrate the aftermath.]", force_situation="defeat",
+        context=context, allow_context_request=False)
     ui.stop_loading()
     if aftermath is None:
         ui.add_combat_text("Beaten down and bleeding, you somehow cling to life.")
-        return
-    _land_turn(ui, state, aftermath, streamed, pending_logs, "[defeat]")
-    hot_context.append(f"[Defeat] {aftermath.narrative}")
-    save_game(state, hot_context, current_slot)
+        return "", NarratorMemoryProposals()
+    if aftermath.context_request is not None:
+        return "", NarratorMemoryProposals()
+    try:
+        session.prepare_memory(aftermath.memory_proposals)
+    except MemoryValidationError:
+        if streamed[0]:
+            ui.end_narrative_stream(aftermath.narrative)
+        ui.add_system("The aftermath contained invalid memory links and was discarded.")
+        return "", NarratorMemoryProposals()
+    _land_turn(ui, state, aftermath, streamed, "[defeat]", counts_as_turn=False)
+    trace.turn(state, "[defeat aftermath]", "defeat", aftermath, stats=session_stats)
+    return aftermath.narrative, aftermath.memory_proposals
 
 
-def _handle_combat_aftermath(ui: GameUIProtocol, client, system_prompt, state, hot_context,
-                             current_slot, result, pending_logs):
+def _handle_combat_aftermath(ui: GameUIProtocol, client, system_prompt, state, result,
+                             context, session):
     """A won or broken-off fight gets a short closing beat, so victory isn't just a
     dice log handed back: spoils land in inventory, a notable outcome is recorded, and
     the scene settles. Mirrors _handle_defeat for the non-defeat outcomes. The combat
-    log line is already in hot_context, so the narrator can see how it went, including
-    who died, who ran, and who gave up."""
+    log line is already in the turn's transcript block, so the narrator can see how it
+    went, including who died, who ran, and who gave up."""
     prompts = {
         "victory": "[The fight is over — you came out on top. Narrate the aftermath and "
                    "any spoils. If anyone broke or surrendered, say where that left them.]",
@@ -755,40 +711,42 @@ def _handle_combat_aftermath(ui: GameUIProtocol, client, system_prompt, state, h
                   "it for them.]",
     }
     prompt = prompts.get(result, prompts["victory"])
-    # Build the plan here rather than inside call_llm so the spoils seed's pick
-    # can be committed against the response - otherwise aftermath seeds would
-    # never enter the anti-repetition buffer and could repeat fight after fight.
-    plan = director.build_turn_plan(state, prompt, "aftermath")
     ui.start_loading()
-    aftermath, streamed = _call_turn(ui, client, system_prompt, state,
-                                     hot_context[-10:], prompt,
+    aftermath, streamed = _call_turn(ui, client, system_prompt, state, prompt,
                                      force_situation="aftermath",
-                                     director_plan=plan)
+                                     context=context,
+                                     allow_context_request=False)
     ui.stop_loading()
     if aftermath is None:
-        return
-    director.commit_plan(state, plan, aftermath.state_changes)
-    _land_turn(ui, state, aftermath, streamed, pending_logs, "[aftermath]")
-    hot_context.append(f"[Aftermath] {aftermath.narrative}")
-    save_game(state, hot_context, current_slot)
+        return "", NarratorMemoryProposals()
+    if aftermath.context_request is not None:
+        return "", NarratorMemoryProposals()
+    try:
+        session.prepare_memory(aftermath.memory_proposals)
+    except MemoryValidationError:
+        if streamed[0]:
+            ui.end_narrative_stream(aftermath.narrative)
+        ui.add_system("The aftermath contained invalid memory links and was discarded.")
+        return "", NarratorMemoryProposals()
+    _land_turn(ui, state, aftermath, streamed, "[aftermath]", counts_as_turn=False)
+    trace.turn(state, "[combat aftermath]", "aftermath", aftermath, stats=session_stats)
+    return aftermath.narrative, aftermath.memory_proposals
 
 
-def _save_and_quit(ui: GameUIProtocol, state, hot_context, current_slot):
+def _save_and_quit(ui: GameUIProtocol, state, recent_transcript, current_slot):
     """Persist everything and end the session. Shared by typed `quit` and the
     pause menu's Save & quit. Sets `ui.running = False`, which both UIs treat as the
     signal to tear down (the worker loop ends → the app exits) — no extra keypress."""
-    save_session(hot_context, state)
-    save_game(state, hot_context, current_slot)
+    save_game(state, recent_transcript, current_slot)
     session_stats.flush()  # silent diagnostics only — no token/cost readout in-game
     ui.add_system(f"Saved to '{current_slot}'.")
     ui.running = False
 
 
-def _save_to_menu(ui: GameUIProtocol, state, hot_context, current_slot):
+def _save_to_menu(ui: GameUIProtocol, state, recent_transcript, current_slot):
     """Persist and return to the opening menu without ending the session. Shared
     by the pause menu's Save & main menu."""
-    save_session(hot_context, state)
-    save_game(state, hot_context, current_slot)
+    save_game(state, recent_transcript, current_slot)
     session_stats.flush()
 
 
@@ -799,16 +757,12 @@ def pause_menu(ui: GameUIProtocol, state: EngineState):
         choice = ui.show_menu(
             "Paused",
             [("Resume", "resume"),
-             ("Journal", "journal"),
              ("Load a save", "load"),
              ("Settings", "settings"),
              ("Save & main menu", "menu"),
              ("Save & quit", "quit")],
             subtitle="Esc or Resume returns to the game.",
         )
-        if choice == "journal":
-            journal_menu(ui, state)
-            continue
         if choice == "load":
             saves = list_saves()
             if not saves:
@@ -961,7 +915,9 @@ class GUICombatInterface(CombatInterface):
             f"Active effects: {state._effects_string()}"
         )
         scene_block = (
-            f"Setting: {state.player.setting or 'grounded low fantasy'}\n"
+            f"Setting: {state.player.setting or DEFAULT_SETTING}\n"
+            f"Tone: {state.player.tone or DEFAULT_TONE}\n"
+            f"Campaign notes: {state.player.notes or 'none'}\n"
             f"Place: {state.location} | {state._time_label()}"
             + (f" | {state.weather}" if state.weather else "")
         )
@@ -1035,19 +991,23 @@ def game_thread(ui: GameUIProtocol):
     # Build the client after any setup/Settings changes have been applied.
     client = config.make_client()
     current_slot = "autosave"
+    store = None
+    session = None
     if mode == "load":
         loaded = load_game(slot)
         if loaded:
-            state, hot_context = loaded
+            state, recent_transcript = loaded
             current_slot = slot
-            _resume_session(ui, client, state, hot_context)
+            _resume_session(ui, client, state, recent_transcript)
         else:
             ui.add_system("Save could not be loaded. Starting new game.")
-            state, hot_context = new_game(ui, client, system_prompt)
-            current_slot = _unique_slot(state.player.name) if state else "autosave"
+            state, recent_transcript, current_slot, store, session = new_game(
+                ui, client, system_prompt
+            )
     else:
-        state, hot_context = new_game(ui, client, system_prompt)
-        current_slot = _unique_slot(state.player.name) if state else "autosave"
+        state, recent_transcript, current_slot, store, session = new_game(
+            ui, client, system_prompt
+        )
 
     if state is None:
         # Character creation was quit (running=False → exit) or the opening call
@@ -1056,210 +1016,53 @@ def game_thread(ui: GameUIProtocol):
     if not ui.running:
         return
 
-    # Write the slot immediately so a new game shows up in Load right away.
-    save_game(state, hot_context, current_slot)
+    # A loaded save that was already a logged save resumes its trace file (append).
+    if state.logging_on:
+        trace.start(_trace_path(current_slot), resume=True)
 
-    # Background journal writer ("chronicler"). Every so often a separate thread
-    # writes the next journal chapter and drops it in a queue. Only the main game
-    # thread ever changes game state, and it's the one that takes chapters off the
-    # queue and adds them — so the two never touch the state at the same time and we
-    # don't need any locking. (The threads are started with daemon=True, which just
-    # means they won't keep the program running if you quit mid-write.)
-    chronicle_queue: queue.Queue = queue.Queue()
-    chronicle_busy = [False]
+    if store is None or session is None:
+        store = CampaignStore(logs._slot_path(current_slot))
+        session = GameSession(
+            state,
+            store,
+            client,
+            config.MODEL_SUMMARY,
+            serialize_state=lambda value: _state_to_dict(value, []),
+            session_stats=session_stats,
+        )
+        session.save()
 
-    def _drain_chronicle():
-        applied = False
-        while True:
-            try:
-                ch = chronicle_queue.get_nowait()
-            except queue.Empty:
-                break
-            if ch.get("turn", 0) > state.session_turn:
-                continue  # written from a turn that was since rewound — drop it
-            state.journal.append(ch)
-            applied = True
-        if applied:
-            save_game(state, hot_context, current_slot)
-
-    def _maybe_chronicle(event: bool = False):
-        if chronicle_busy[0]:
-            return
-        gap = state.session_turn - state.last_chronicle_turn
-        # Never cluster entries; otherwise fire on the soft cadence, or early when
-        # something noteworthy happened this turn.
-        if gap < CHRONICLE_MIN_GAP or (gap < CHRONICLE_EVERY and not event):
-            return
-        state.last_chronicle_turn = state.session_turn  # steady cadence even if a chapter fails
-        chronicle_busy[0] = True
-        synopsis, recent, tone, turn = state.synopsis, list(hot_context[-12:]), state.player.tone, state.session_turn
-        day = state.day
-
-        def job():
-            try:
-                ch = write_journal_chapter(client, synopsis, recent, tone, turn, day,
-                                           config.MODEL_SUMMARY, session_stats)
-                if ch:
-                    chronicle_queue.put(ch)
-            finally:
-                chronicle_busy[0] = False
-
-        threading.Thread(target=job, daemon=True).start()
-
-    # Background "world director": every so often it moves the world along while the
-    # player is elsewhere — an NPC acts on a grudge, a tension builds — and only ever
-    # touches things that already exist. It posts its changes to a queue the main
-    # game thread applies, the same safe hand-off the journal writer uses. The player
-    # sees these changes naturally next time they come up; there's no pop-up.
-    world_tick_queue: queue.Queue = queue.Queue()
-    world_tick_busy = [False]
-
-    def _drain_world_tick():
-        applied_any = False
-        while True:
-            try:
-                tick = world_tick_queue.get_nowait()
-            except queue.Empty:
-                break
-            for summary in apply_world_tick(state, tick):
-                applied_any = True
-                _debug_log(state.session_turn, "[world-tick]", summary)
-        if applied_any:
-            save_game(state, hot_context, current_slot)
-
-    def _maybe_world_tick(event: bool = False):
-        if world_tick_busy[0]:
-            return
-        # Nothing to advance until there are people or live quests in the world.
-        if not state.npcs and not any(q.status == "active" for q in state.quests):
-            return
-        gap = state.session_turn - state.last_world_tick_turn
-        if gap < WORLD_TICK_MIN_GAP or (gap < WORLD_TICK_EVERY and not event):
-            return
-        state.last_world_tick_turn = state.session_turn  # steady cadence even if it fails
-        world_tick_busy[0] = True
-        synopsis = state.synopsis
-        facts_block = "\n".join(
-            f"- {f.text}" + (f" ({f.location})" if f.location else "")
-            for f in state.world_facts)
-        npcs_block = "\n".join(
-            f"- {r.id} | {r.name} [{r.role or 'unknown'}] | at {r.location or 'unknown'} | "
-            f"disposition {r.disposition}" + (f" | {r.temperament}" if r.temperament else "")
-            + (f" | {r.facts[-1]}" if r.facts else "")
-            for r in state.npcs.values())
-        quests_block = "\n".join(
-            f"- {q.id} | {q.title}" + (f" | {q.stages[-1]}" if q.stages else "")
-            for q in state.quests if q.status == "active")
-        # The turning year is real to the offscreen world too.
-        recent_block = (f"(It is {state.season_label()}, day {state.day}.)\n"
-                        + "\n".join(hot_context[-6:]))
-        fronts_block = "\n".join(
-            f"- {fr.id} | {fr.title} | agenda: {fr.agenda} | steps {fr.clock}/{state.FRONT_CLIMAX}"
-            + (" | AT ITS FINAL STEP — must come due or abate now"
-               if fr.clock >= state.FRONT_CLIMAX else "")
-            + (" | moved recently — leave it this tick"
-               if state.session_turn - max(fr.created_turn, fr.last_advanced_turn)
-               < state.FRONT_COOLDOWN_TURNS else "")
-            + (f" | last sign: {fr.signs[-1]}" if fr.signs else "")
-            for fr in state.live_fronts())
-
-        def job():
-            try:
-                tick = run_world_tick(client, synopsis, facts_block, npcs_block,
-                                      quests_block, recent_block, fronts_block,
-                                      config.MODEL_SUMMARY, session_stats)
-                if tick and tick.developments:
-                    world_tick_queue.put(tick)
-            finally:
-                world_tick_busy[0] = False
-
-        threading.Thread(target=job, daemon=True).start()
-
-    # Ledger compaction ("consolidation"): same background-queue pattern. When the
-    # world-fact ledger or one person's notes have grown long, a call merges the
-    # OLDEST stretch into fewer lines; the engine applies it only if it genuinely
-    # shrank (a compaction that loses ground truth is worse than a long ledger).
-    consolidation_queue: queue.Queue = queue.Queue()
-    consolidation_busy = [False]
-
-    def _drain_consolidation():
-        while True:
-            try:
-                kind, target, batch, merge = consolidation_queue.get_nowait()
-            except queue.Empty:
-                break
-            if kind == "world":
-                ok = state.apply_fact_consolidation(batch, merge.merged)
-            else:
-                ok = state.apply_npc_consolidation(target, batch,
-                                                   [m.text for m in merge.merged])
-            if ok:
-                _debug_log(state.session_turn, "[consolidate]",
-                           f"{kind} {target or ''}: {batch} -> {len(merge.merged)}")
-                save_game(state, hot_context, current_slot)
-
-    def _maybe_consolidate():
-        if consolidation_busy[0]:
-            return
-        if state.session_turn - state.last_consolidation_turn < CONSOLIDATE_EVERY:
-            return
-        # One target per pass: the world ledger first, else the longest sheet.
-        if len(state.world_facts) > WORLD_FACTS_SOFT_CAP:
-            kind, target, batch = "world", None, 20
-            lines = [f.text + (f" (at: {f.location})" if f.location else "")
-                     for f in state.world_facts[:batch]]
-        else:
-            rec = max(state.npcs.values(), key=lambda r: len(r.facts), default=None)
-            if rec is None or len(rec.facts) <= NPC_FACTS_SOFT_CAP:
-                return
-            kind, target, batch = "npc", rec.id, 8
-            lines = list(rec.facts[:batch])
-        state.last_consolidation_turn = state.session_turn
-        consolidation_busy[0] = True
-
-        def job(kind=kind, target=target, batch=batch, lines=lines):
-            try:
-                merge = run_consolidation(client, lines, config.MODEL_SUMMARY,
-                                          session_stats)
-                if merge and merge.merged:
-                    consolidation_queue.put((kind, target, batch, merge))
-            finally:
-                consolidation_busy[0] = False
-
-        threading.Thread(target=job, daemon=True).start()
-
-    # /undo & /retry rewind exactly one turn: the save-dict snapshot taken just
-    # before the last LLM turn, restored through the same loader saves use.
-    turn_snapshot = None
-    last_turn_input = ""
-
-    # Prose log writes (region/NPC/world .md files) are deferred one turn so a
-    # rewound turn leaves no ghost text behind for retrieval to dig back up. A
-    # turn's logs commit when it demonstrably survived: the next action starts,
-    # the session ends, or the player jumps to another save.
-    pending_logs: list[tuple] = []
-
-    def _commit_logs():
-        while pending_logs:
-            response, snapshot = pending_logs.pop(0)
-            process_response(response, snapshot)  # fast file I/O; done inline so
-            # the files are complete before the next turn's retrieval reads them
+    _refresh_ui(ui, state, store)
 
     def _switch_slot(slot) -> None:
         """Jump to another save mid-session (pause menu Load / the /load command).
         The current timeline is committed and saved first — it happened."""
-        nonlocal state, hot_context, current_slot, turn_snapshot
-        _commit_logs()
-        save_game(state, hot_context, current_slot)
+        nonlocal state, recent_transcript, current_slot, store, session
+        session.save()
         loaded = load_game(slot)
         if loaded is None:
             ui.add_system("That save couldn't be loaded.")
             return
-        state, hot_context = loaded
+        state, recent_transcript = loaded
         current_slot = slot
-        turn_snapshot = None  # can't rewind across timelines
+        session.close()
+        store = CampaignStore(logs._slot_path(current_slot))
+        session = GameSession(
+            state,
+            store,
+            client,
+            config.MODEL_SUMMARY,
+            serialize_state=lambda value: _state_to_dict(value, []),
+            session_stats=session_stats,
+        )
+        # Repoint the trace at the new slot: stop the old one, open the new one only if
+        # the save we jumped to is itself a logged save.
+        trace.stop()
+        if state.logging_on:
+            trace.start(_trace_path(slot), resume=True)
         ui.clear()
-        _resume_session(ui, client, state, hot_context)
+        _resume_session(ui, client, state, recent_transcript)
+        _refresh_ui(ui, state, store)
 
     # main loop
     while ui.running:
@@ -1267,28 +1070,32 @@ def game_thread(ui: GameUIProtocol):
         if not ui.running:
             break
 
-        _drain_chronicle()   # fold in any chapter the chronicler finished
-        _drain_world_tick()  # fold in any offscreen developments the director made
-        _drain_consolidation()  # fold in any finished ledger compaction
+        for message in session.apply_background_results():
+            if "failed" in message.lower() or "rejected" in message.lower():
+                ui.add_system(message)
 
         # Esc during play opens the pause menu rather than quitting.
         if player_input == PAUSE_SENTINEL:
             action = pause_menu(ui, state)
             if action == "quit":
-                _commit_logs()
-                _save_and_quit(ui, state, hot_context, current_slot)
+                session.save()
+                session.close()
+                _save_and_quit(ui, state, [], current_slot)
                 break
             if action == "menu":
-                _commit_logs()
-                _save_to_menu(ui, state, hot_context, current_slot)
+                session.save()
+                session.close()
+                _save_to_menu(ui, state, [], current_slot)
+                trace.stop()  # a new game/load will reopen from its own logging_on flag
                 return "menu"  # back to the opening menu, session intact
             if isinstance(action, tuple) and action[0] == "load":
                 _switch_slot(action[1])
             continue
 
         if player_input.lower() in ("quit", "exit", "/quit", "/exit"):
-            _commit_logs()
-            _save_and_quit(ui, state, hot_context, current_slot)
+            session.save()
+            session.close()
+            _save_and_quit(ui, state, [], current_slot)
             break
 
         # If set, pins the beat for this turn instead of guessing it from the words.
@@ -1300,47 +1107,22 @@ def game_thread(ui: GameUIProtocol):
             cmd = player_input[1:].strip()
             low = cmd.lower()
             first = low.split()[:1]
-            # /undo rewinds the last turn; /retry rewinds it AND replays the same
-            # input (falls through to the turn handler like /use does).
-            if first in (["undo"], ["retry"]):
-                ui.add_player_input(player_input)
-                if turn_snapshot is None:
-                    ui.add_system("Nothing to rewind — no turn taken yet.")
-                    continue
-                # Discard everything computed from the turn being rewound — queued
-                # journal chapters / world ticks AND its uncommitted prose logs —
-                # so an undone event can't resurface anywhere.
-                for bg_queue in (chronicle_queue, world_tick_queue, consolidation_queue):
-                    while True:
-                        try:
-                            bg_queue.get_nowait()
-                        except queue.Empty:
-                            break
-                pending_logs.clear()
-                state, hot_context = state_from_dict(turn_snapshot)
-                _refresh_ui(ui, state)
-                if first == ["undo"]:
-                    turn_snapshot = None  # single-level: can't rewind past this
-                    save_game(state, hot_context, current_slot)
-                    ui.add_system("Rewound — the last turn never happened.")
-                    continue
-                player_input = last_turn_input
-                ui.add_system("Rewound — trying that again…", instant=True)
-            elif first == ["save"]:
+            if first == ["save"]:
                 ui.add_player_input(player_input)
                 name = cmd[len("save"):].strip() or f"{state.player.name} turn {state.session_turn}"
                 slot = _unique_slot(name)
-                save_game(state, hot_context, slot)
+                session.save()
+                store.copy_to(logs._slot_path(slot))
                 ui.add_system(f"Save state written: '{slot}'. "
                               f"(Autosave continues on '{current_slot}'.)")
                 continue
             # /use of a *narrative* item plays as a real turn (the LLM narrates it),
             # so it falls through to the turn handler below instead of continuing.
             elif first == ["use"]:
-                result = handle_local_command(cmd, state)
+                result = handle_local_command(cmd, state, session.store)
                 if result is PLAY_AS_ACTION:
                     player_input = cmd  # e.g. "use the torch" -> played as an action
-                    forced_beat = "item"  # give item use its own director's note
+                    forced_beat = "item"  # use the item-specific prose guidance
                 else:
                     ui.add_player_input(player_input)
                     ui.add_system(result if isinstance(result, str) else "Nothing happens.")
@@ -1349,21 +1131,8 @@ def game_thread(ui: GameUIProtocol):
                 ui.add_player_input(player_input)
                 if low in ("settings", "options", "config"):
                     settings_menu(ui)
-                elif first in (["find"], ["search"]):
-                    # Routed here (not handle_local_command) so the search can
-                    # also see the recent turns, not just durable memory.
-                    result = format_search(state, cmd.partition(" ")[2], hot_context)
-                    title, _, body = result.partition("\n")
-                    ui.add_panel(title, body)
-                elif low == "sheet export":
-                    path = export_character(state)
-                    ui.add_system(f"Character sheet written to:\n{path}\n"
-                                  "Start a new game and choose \"Import a sheet\" to bring "
-                                  "this character into another campaign.")
                 elif low in ("sheet", "character", "char"):
-                    ui.add_panel("Character sheet", format_character_sheet(state))
-                    ui.add_system("(/sheet export writes this to a file you can "
-                                  "import in a new game.)", instant=True)
+                    ui.add_panel("Character sheet", format_character_sheet(state, session.store.known_facts()))
                 elif low in ("load", "loadgame"):
                     saves = list_saves()
                     if not saves:
@@ -1372,46 +1141,47 @@ def game_thread(ui: GameUIProtocol):
                         slot = _choose_save(ui, saves)
                         if slot:
                             _switch_slot(slot)
-                elif first in (["threads"], ["thread"], ["undertakings"]):
-                    # Longer undertakings in motion (the Director's threads):
-                    # list them plainly, or drop one so nothing can trap the
-                    # player in a shape they've lost interest in.
-                    parts = cmd.split()
-                    if len(parts) >= 2 and parts[1].lower() == "drop":
-                        try:
-                            idx = int(parts[2]) - 1 if len(parts) >= 3 else -1
-                        except ValueError:
-                            idx = -1
-                        if 0 <= idx < len(state.threads):
-                            dropped = state.threads.pop(idx)
-                            ui.add_system("✦ Let go — "
-                                          f"{dropped.procedure_id.replace('-', ' ')}. "
-                                          "The world won't hold it against you.")
-                        else:
-                            ui.add_system("No such undertaking — /threads lists "
-                                          "them by number.")
+                elif first == ["log"]:
+                    # Under-the-hood debug/judging toggle (not in the player help): make
+                    # this save a "logged save" and every turn from here appends a full
+                    # record to data/diagnostics/traces/<slot>.md, under GAME_DATA_DIR.
+                    arg = cmd[3:].strip().lower()
+                    if arg in ("off", "stop"):
+                        turn_on = False
+                    elif arg in ("on", "start"):
+                        turn_on = True
                     else:
-                        rows = director.describe_threads(state)
-                        if rows:
-                            body = "\n".join(f"{i}. {r}" for i, r in enumerate(rows, 1))
-                            body += "\n(/threads drop <number> abandons one)"
-                            ui.add_panel("Undertakings", body)
+                        turn_on = not state.logging_on
+                    state.logging_on = turn_on
+                    if turn_on:
+                        trace.start(_trace_path(current_slot))
+                        ui.add_system(f"Turn logging ON. From turn {state.session_turn} on, "
+                                      f"every turn appends to "
+                                      f"{_trace_path(current_slot)}")
+                    else:
+                        trace.stop()
+                        ui.add_system("Turn logging OFF. This save is no longer a logged save.")
+                    session.save()
+                elif first in (["theme"], ["themes"]):
+                    # Bare /theme opens the picker; /theme <name> sets it directly by
+                    # short key or label word ("/theme light", "/theme neon").
+                    arg = cmd.partition(" ")[2].strip()
+                    if not arg:
+                        _theme_picker(ui)
+                    else:
+                        key = _resolve_theme(arg)
+                        if key:
+                            _apply_theme(ui, key)
                         else:
-                            ui.add_panel("Undertakings",
-                                         "Nothing long-running is in motion. Take on "
-                                         "something that can't be done in a day — an "
-                                         "apprenticeship, a job, a mystery — and it "
-                                         "will be tracked here.")
-                elif low in ("theme", "themes"):
-                    _theme_picker(ui)
-                elif low in ("journal", "diary", "journey"):
-                    journal_menu(ui, state)
+                            from game import palette
+                            ui.add_system(f"No theme called '{arg}'. Options: "
+                                          + ", ".join(palette.THEMES) + ".")
                 elif low in ("tutorial", "tutorials", "howto", "how to play"):
                     show_tutorial(ui)
                 elif low in ("help", "commands", "?", ""):
                     ui.add_panel("Commands", COMMANDS_HELP)
                 else:
-                    result = handle_local_command(cmd, state)
+                    result = handle_local_command(cmd, state, session.store)
                     if isinstance(result, str):
                         if "\n" in result:  # multi-line read-outs get a card
                             title, _, body = result.partition("\n")
@@ -1423,117 +1193,100 @@ def game_thread(ui: GameUIProtocol):
                 continue
 
         ui.add_player_input(player_input)
-
-        # A new action means the previous turn survived — its prose can be logged.
-        _commit_logs()
-
-        # Snapshot the world as it stands, so /undo and /retry can rewind this turn
-        # (taken before the roll-up below, so a rewind restores the synopsis too).
-        turn_snapshot = _state_to_dict(state, hot_context)
-        last_turn_input = player_input
-
-        # Once the recent-turn history gets long, roll the oldest turns up into the
-        # running "story so far" summary and keep a good number of recent turns in
-        # full. Recent turns kept word-for-word matter most for keeping the story
-        # straight, and the extra text is cheap on a small model.
-        if len(hot_context) > 16:
-            evicted = hot_context[:6]
-            state.synopsis = update_synopsis(client, state.synopsis, evicted, config.MODEL_SUMMARY, session_stats)
-            hot_context = hot_context[6:]
-            # If the synopsis has outgrown its budget, seal that stretch into an
-            # immutable arc instead of re-compressing it forever (which is how early
-            # detail used to bleed away). The sealed text stays searchable; a short
-            # bridge carries the open threads into the next stretch. Deliberately
-            # silent: this is memory housekeeping, and the player already has journal
-            # chapters as their chapter concept — a second set of titles would only
-            # muddy that.
-            maybe_seal_arc(client, state, config.MODEL_SUMMARY, session_stats)
+        turn_state_before = _state_to_dict(state, [])
 
         ui.start_loading()
 
-        # The Director's first pass. A free pre-check keeps ordinary turns
-        # single-call; only when the player's words hit a procedure's cues (or a
-        # running thread has momentum) does the small manifest call run to judge
-        # which thread this turn touches and whether a step finished. The engine
-        # then moves the pointers itself, validated — the model only ever picks
-        # from ids it was shown.
-        procedures = director.load_procedures()
-        outcome, threads_before = None, None
-        run_pass, openable = director.manifest_gate(state, player_input, procedures)
-        if run_pass:
-            threads_before = copy.deepcopy(state.threads)
-            manifest = run_manifest(client, state, hot_context, player_input,
-                                    openable, procedures, config.MODEL_NARRATIVE,
-                                    session_stats)
-            if manifest is not None:
-                allowed = {t.procedure_id for t in state.threads} | set(openable)
-                thread_id = manifest.thread if manifest.thread in allowed else None
-                outcome = director.apply_manifest(state, thread_id,
-                                                  manifest.completed_stages,
-                                                  manifest.abandoned, procedures)
         situation = forced_beat or classify_situation(player_input, state)
-        plan = director.build_turn_plan(state, player_input, situation, outcome,
-                                        procedures)
 
-        # Stream the narrative: the first delta swaps the spinner for live text;
-        # the (invisible) state JSON streams after the prose. _call_turn retries a
-        # failed call and reports in-game, so a hiccup never ends the session.
+        # One token-budgeted packet per call, assembled in game/packet.py. The
+        # response mode arrives first: narration can stream immediately after a
+        # `narrate` mode, while a private memory request never reaches the UI.
+        context = session.context(player_input=player_input)
         response, streamed = _call_turn(ui, client, system_prompt, state,
-                                        hot_context[-10:], player_input,
+                                        player_input,
                                         force_situation=situation,
-                                        director_plan=plan)
+                                        context=context, stream=True)
         if response is None:
-            # The turn never happened, so neither did the manifest's ledger moves.
-            if threads_before is not None:
-                state.threads = threads_before
             continue  # already reported; the player can just try again
-        # Record which rolled seeds the response actually used (before apply, so a
-        # "new NPC" is judged against the registry as the seed saw it).
-        director.commit_plan(state, plan, response.state_changes)
+        if response.mode == "request_memory":
+            retrieved = session.retrieve(response.context_request)
+            context = session.context(retrieved=retrieved)
+            response, streamed = _call_turn(
+                ui, client, system_prompt, state, player_input,
+                force_situation=situation, context=context,
+                allow_context_request=False, stream=True,
+                prioritize_retrieved=True,
+            )
+            if response is None or response.mode != "narrate":
+                ui.stop_loading()
+                ui.add_system("The narrator could not finish after retrieving memory.")
+                continue
+
+        try:
+            session.prepare_memory(response.memory_proposals)
+        except MemoryValidationError as exc:
+            if streamed[0]:
+                ui.end_narrative_stream(response.narrative)
+            _restore_state(state, turn_state_before)
+            ui.stop_loading()
+            ui.add_system(f"The narrator returned invalid memory links: {exc}")
+            continue
+
         ui.stop_loading()  # no-op if a delta already cleared it
-        _land_turn(ui, state, response, streamed, pending_logs, player_input)
-        _announce_threads(ui, outcome)
+        _land_turn(ui, state, response, streamed, player_input)
+        trace.turn(state, player_input, situation, response,
+                   stats=session_stats)  # no-op unless a logged save is open
 
-        # Record the turn in memory BEFORE resolving any combat it triggered, so the
-        # transcript stays chronological and a defeat aftermath can see this turn.
-        hot_context.append(
-            f"[Turn {state.session_turn}] Player: {player_input} | {response.narrative}"
-        )
-
+        combat_result = None
+        aftermath_text = ""
+        aftermath_proposals = NarratorMemoryProposals()
         if response.state_changes.combat_triggered and response.state_changes.encounters:
             combat_result = run_combat_ui(ui, state, response.state_changes.encounters, client)
+            trace.combat(combat_result, state)  # no-op unless a logged save is open
             _debug_log(state.session_turn, "[combat]", f"Result: {combat_result['result']} | {', '.join(combat_result['log'])}")
+            # The turn just played is not in the store yet, so hand the aftermath
+            # call its own transcript block for the fight it has to close out.
+            aftermath_context = context.with_turn(
+                "[Current turn]\n" + response.narrative
+                + "\nCombat: " + ", ".join(combat_result["log"])
+            )
             if combat_result["result"] == "defeat":
-                _handle_defeat(ui, client, system_prompt, state, hot_context,
-                               current_slot, pending_logs)
+                aftermath_text, aftermath_proposals = _handle_defeat(
+                    ui, client, system_prompt, state, aftermath_context, session
+                )
             else:
-                # Record the dice log first so the aftermath beat can see how it went,
-                # then narrate the close (spoils, consequence) instead of just returning.
-                hot_context.append(f"[Combat] {', '.join(combat_result['log'])}")
-                _handle_combat_aftermath(ui, client, system_prompt, state, hot_context,
-                                         current_slot, combat_result["result"], pending_logs)
+                aftermath_text, aftermath_proposals = _handle_combat_aftermath(
+                    ui, client, system_prompt, state, combat_result["result"],
+                    aftermath_context, session,
+                )
             _refresh_ui(ui, state)  # HP/gear may have changed in the fight
 
-        # Autosave to the active slot so a crash or close never loses a turn.
-        save_game(state, hot_context, current_slot)
-
-        # Maybe kick off a background journal chapter for the recent arc — sooner
-        # when something noteworthy landed this turn (a new place, a quest beat, a fight).
-        sc = response.state_changes
-        significant_event = bool(
-            sc.location_is_new
-            or sc.quest_added
-            or (sc.quest_updated and sc.quest_updated.status in ("completed", "failed"))
-            or sc.combat_triggered
-        )
-        _maybe_chronicle(event=significant_event)
-        # Let the world move when time passes (travel, rest) or on the soft cadence.
-        _maybe_world_tick(event=sc.action_type in ("medium", "long") or bool(sc.set_time_of_day))
-        _maybe_consolidate()
+        try:
+            memory_proposals = _combine_memory_proposals(
+                response.memory_proposals, aftermath_proposals
+            )
+            session.record_turn(
+                player_input=player_input,
+                narrative=response.narrative,
+                state_changes=response.state_changes.model_dump(mode="json"),
+                state_before=turn_state_before,
+                combat=combat_result,
+                aftermath=aftermath_text,
+                memory_proposals=memory_proposals,
+            )
+        except Exception:
+            _restore_state(state, turn_state_before)
+            _refresh_ui(ui, state)
+            ui.add_system("The turn could not be saved, so its state was rolled back.")
+        else:
+            _refresh_ui(ui, state, store)
 
     # Session over. The quit-word path committed already; this covers the app
     # being closed directly — the final turn is in the autosave, so it happened.
-    _commit_logs()
+    session.save()
+    session.close()
+    trace.stop()
 
 
 # ── new game ──────────────────────────────────────────────────────────────────
@@ -1545,100 +1298,73 @@ def new_game(ui: GameUIProtocol, client, system_prompt) -> tuple:
 
     ui.add_system("Welcome. (New here? Type /tutorial any time for a quick tour.)\n")
 
-    # Character creation is one modal form. Bundled starter sheets and the player's
-    # own exports are pre-parsed and offered inside it (pick one to load into the
-    # editable fields); the form also resolves an import path-or-paste inline. Every
-    # path — blank, template, import — returns ONE thing: a character-sheet dict, so
-    # the logic below is shared. The WORLD never carries over; only the character
-    # does. Imported/starter identity, voice, stats, and gear apply via the sheet.
-    def _parse_file(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return parse_character_sheet(f.read())
-        except OSError:
-            return None
-
-    templates = [(t["name"], s) for t in list_templates()
-                 if (s := _parse_file(t["path"]))]
-    templates += [(f"{c['name']} (your export)", s) for c in list_characters()
-                  if (s := _parse_file(c["path"]))]
-
-    result = ui.show_new_game_form(templates, load_sheet_source)
+    result = ui.show_new_game_form()
     if not result or not ui.running:
-        return None, None
-    sheet = result["sheet"]
-    setting = (result.get("setting") or "").strip()
+        return None, None, None, None, None
+    setting = (result.get("setting") or "").strip() or DEFAULT_SETTING
+    notes = (result.get("notes") or "").strip()
 
-    name = (sheet.get("name") or "").strip() or "Wanderer"
+    name = (result.get("name") or "").strip() or "Wanderer"
     ui.add_player_input(name)
-    background = sheet.get("background") or "unknown wanderer, generate something fitting the world"
-    if sheet.get("deeds"):
-        # Deeds ride along as backstory the narrator sees every turn — the past
-        # colors the new world without importing any of it.
-        background += (" Marks of an earlier tale: "
-                       + "; ".join(sheet["deeds"][:6]) + ".")
-    tone = sheet.get("tone") or "no preference — use your strongest, most fitting voice"
+    background = (result.get("background") or "").strip()
+    tone = (result.get("tone") or "").strip()
 
-    # Only STRUCTURED gear/coin already in state should stop the seed from issuing
-    # its own — and independently, so setting just a purse doesn't suppress gear the
-    # player *described* in their background (that route still works: no structured
-    # item means the narrator outfits them from the prose as usual). Max HP isn't
-    # kit, so it gates nothing here.
-    has_gear = bool(sheet.get("weapons") or sheet.get("armor")
-                    or sheet.get("consumables") or sheet.get("trinkets"))
-    has_coin = sheet.get("coin") is not None
-    if sheet.get("deeds") or has_gear:
-        ui.add_system(f"{name} steps out of an earlier tale — their past comes with them.")
-
-    player = PlayerCharacter(name=name, background=background, tone=tone, setting=setting)
+    player = PlayerCharacter(name=name, background=background, tone=tone,
+                             setting=setting, notes=notes)
     state = EngineState(player=player)
     # Start somewhere in the turning year - not every story opens in spring.
     state.season_offset = random.randrange(state.YEAR_DAYS)
-    state.apply_character_sheet(sheet)
-    hot_context = []
+    recent_transcript = []
+    current_slot = _unique_slot(name)
+    store = CampaignStore(logs._slot_path(current_slot))
+    session = GameSession(
+        state,
+        store,
+        client,
+        config.MODEL_SUMMARY,
+        serialize_state=lambda value: _state_to_dict(value, []),
+        session_stats=session_stats,
+    )
 
     ui.set_context(name, [], [], [])
-    ui.add_system("Generating world...")
+    ui.add_system("Generating the opening scene. It will appear after validation and saving.")
 
-    seed_text = SEED_INSTRUCTION
-    if has_gear:
-        seed_text += (" The player already carries gear from an earlier tale (in "
-                      "engine state) — do NOT issue new starting gear; let what they "
-                      "carry and the marks of their past color the scene.")
-    if has_coin:
-        seed_text += (" The player already has a purse (in engine state) — do NOT "
-                      "grant additional starting coin.")
-
-    # Stream the opening scene live — it's the first impression, so don't make the
-    # player wait on a blank spinner for the whole thing. If the call fails, the
-    # character is NOT lost: offer to try again with the same answers.
+    # The opening is turn one. Buffer it until validation and persistence succeed so
+    # the first visible scene has the same durable record as every later turn.
     while True:
         ui.start_loading()
-        seed_response, streamed = _call_turn(ui, client, system_prompt, state, [],
-                                             seed_text, force_situation="opening")
+        seed_response, _ = _call_turn(
+            ui, client, system_prompt, state, SEED_INSTRUCTION,
+            force_situation="opening", allow_context_request=False, stream=False,
+        )
         ui.stop_loading()
         if seed_response is not None:
-            break
+            state_before = _state_to_dict(state, [])
+            try:
+                session.prepare_memory(seed_response.memory_proposals)
+                state.apply_state_changes(seed_response.state_changes)
+                session.record_turn(
+                    player_input="[opening scene]",
+                    narrative=seed_response.narrative,
+                    state_changes=seed_response.state_changes.model_dump(mode="json"),
+                    state_before=state_before,
+                    memory_proposals=seed_response.memory_proposals,
+                )
+            except Exception:
+                _restore_state(state, state_before)
+            else:
+                break
         choice = ui.show_menu(
             "The opening couldn't be written",
             [("Try again", "retry"), ("Back to main menu", "__back__")],
             subtitle="Your character is kept — nothing you entered is lost.")
         if choice != "retry" or not ui.running:
-            return None, None
-    state.apply_state_changes(seed_response.state_changes)
-    write_world_seed(seed_response.narrative, state)
-    snapshot = {
-        "session_turn": state.session_turn,
-        "location": state.location,
-        "time_label": state._time_label(),
-    }
-    threading.Thread(target=process_response, args=(seed_response, snapshot), daemon=True).start()
+            session.close()
+            delete_save(current_slot)
+            return None, None, None, None, None
 
-    _refresh_ui(ui, state)
-    if streamed[0]:
-        ui.end_narrative_stream(seed_response.narrative, area_intro=True)
-    else:
-        ui.add_narrative(seed_response.narrative, area_intro=True)
-    hot_context.append(f"[Scene]: {seed_response.narrative}")
+    _refresh_ui(ui, state, store)
+    ui.add_narrative(seed_response.narrative, area_intro=True)
+    recent_transcript.append(f"[Scene]: {seed_response.narrative}")
 
-    return state, hot_context
+    return state, recent_transcript, current_slot, store, session

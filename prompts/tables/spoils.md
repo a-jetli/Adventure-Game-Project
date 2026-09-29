@@ -1,3 +1,5 @@
+<!-- [TODO] Current-engine reference only. Do not wire into the target architecture. -->
+
 # spoils
 
 > IF this turn hands the player a payoff - a fight won, a job settled, a claim

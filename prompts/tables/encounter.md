@@ -1,3 +1,5 @@
+<!-- [TODO] Current-engine reference only. Do not wire into the target architecture. -->
+
 # encounter
 
 > IF the road offers a meeting or a moment this turn, build it from this seed.

@@ -1,3 +1,5 @@
+<!-- [TODO] Current-engine reference only. Do not wire into the target architecture. -->
+
 # making-a-thing
 order: sequence
 cues: craft a, forge a, build a, make a, make myself, build myself, put together, assemble a, fashion a, brew a, construct a

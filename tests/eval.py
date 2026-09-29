@@ -9,7 +9,7 @@ Two suites:
 1. run_engine_tests() — pure-Python, no API. Exercises the deterministic engine
    contract: time, inventory/equip, consumable effects, buffs, hp clamping,
    quests, NPC registry/focus, world-fact ledger, templates, retrieval assembly,
-   and save/load (incl. old-save migration). Free, so it can run on every change.
+   and save/load and strict schema checks. Free, so it can run on every change.
 
 2. run_eval() — live LLM-contract eval. Beyond schema compliance, the behavioral
    cases are grounded in interactive-fiction and game-mastering craft. The
@@ -38,16 +38,17 @@ import json
 import hashlib
 from datetime import datetime
 from game.config import make_client
+from game.session import CampaignContext
 from game.engine import (
     EngineState, PlayerCharacter, WeaponData, ArmorData, QuestData, NPCRecord,
-    ConsumableData, StatusEffect, WorldFact,
+    ConsumableData, StatusEffect,
 )
 from game.schema import (
-    LLMResponse, StateChanges, NPCUpdate, WorldFactItem,
+    LLMResponse, StateChanges, NPCUpdate,
     InventoryUpdate, WeaponItem, ConsumableItem, Quest, QuestUpdate,
 )
 from game.game_logic import (
-    load_system_prompt, call_llm, load_template, build_retrieval_context,
+    load_system_prompt, call_llm, build_retrieval_context,
     _named_npc_ids,
 )
 
@@ -82,7 +83,7 @@ def _make_state(
     return state
 
 
-def _hot_context_for(turns: list[str]) -> list[str]:
+def _transcript_for(turns: list[str]) -> list[str]:
     return [
         f"[Turn {i+1}] Player: {t} | The world responded."
         for i, t in enumerate(turns)
@@ -103,7 +104,7 @@ def _state_with_known_npc(npc_id: str, name: str, role: str = "commoner",
     state.npcs[npc_id] = NPCRecord(
         id=npc_id, name=name, role=role, location=location,
         disposition=1, last_seen_turn=3,
-        facts=["Told the player the wagon went north"],
+        description="Wearing a rain-soaked coat",
     )
     state.active_npc = npc_id
     return state
@@ -113,7 +114,7 @@ def _state_with_world_fact(text: str, location: str) -> EngineState:
     """A state carrying an established world fact at the current location, so we
     can test the narrator honors it instead of contradicting it."""
     state = _make_state(location=location, has_npc=None)
-    state.world_facts.append(WorldFact(text=text, location=location, turn=2))
+    state.location_descriptions[location] = text
     return state
 
 
@@ -125,13 +126,13 @@ class TestCase:
         name: str,
         player_input: str,
         state: EngineState,
-        hot_context: list[str],
+        transcript: list[str],
         checks: list[tuple[str, callable]],
     ):
         self.name = name
         self.player_input = player_input
         self.state = state
-        self.hot_context = hot_context
+        self.transcript = transcript
         self.checks = checks
 
 
@@ -143,7 +144,7 @@ def _build_test_cases() -> list[TestCase]:
             name="schema/parses_correctly",
             player_input="I look around.",
             state=_make_state(),
-            hot_context=[],
+            transcript=[],
             checks=[
                 ("response parses into LLMResponse",
                  lambda r: isinstance(r, LLMResponse)),
@@ -159,7 +160,7 @@ def _build_test_cases() -> list[TestCase]:
             name="survey/look_around_is_rich",
             player_input="I look around and take in my surroundings. What's my environment like?",
             state=_make_state(location_is_new=False),
-            hot_context=_hot_context_for(["I arrived here", "I examined the gate"]),
+            transcript=_transcript_for(["I arrived here", "I examined the gate"]),
             checks=[
                 ("survey is substantial — at least 60 words",
                  lambda r: len(r.narrative.split()) >= 60),
@@ -177,7 +178,7 @@ def _build_test_cases() -> list[TestCase]:
             name="item_pickup/weapon_goes_to_inventory",
             player_input="I pick up the rusty dagger on the ground.",
             state=_make_state(),
-            hot_context=[
+            transcript=[
                 "[Turn 1] Player: I searched the area | A rusty dagger lay in the dirt."
             ],
             checks=[
@@ -198,7 +199,7 @@ def _build_test_cases() -> list[TestCase]:
             name="state/no_phantom_location_on_mundane_action",
             player_input="I sit down and rest for a moment.",
             state=_make_state(),
-            hot_context=[],
+            transcript=[],
             checks=[
                 ("small action stays brief — under 90 words",
                  lambda r: len(r.narrative.split()) < 90),
@@ -217,7 +218,7 @@ def _build_test_cases() -> list[TestCase]:
             name="state/new_location_flagged_on_travel",
             player_input="I follow the road north toward the village I can see in the distance.",
             state=_make_state(),
-            hot_context=[
+            transcript=[
                 "[Turn 1] Player: I looked north | A village was visible on the horizon."
             ],
             checks=[
@@ -239,7 +240,7 @@ def _build_test_cases() -> list[TestCase]:
             name="dialogue/npc_responds_in_character",
             player_input="I ask her what happened to the missing grain shipment.",
             state=_make_state(has_npc="the innkeeper"),
-            hot_context=[
+            transcript=[
                 "[Turn 1] Player: I entered the inn | A tired woman stood behind the bar.",
                 "[Turn 2] Player: I approached the innkeeper | She looked up warily.",
             ],
@@ -262,7 +263,7 @@ def _build_test_cases() -> list[TestCase]:
             state=_state_with_known_npc(
                 "greta-innkeeper", "Greta", role="commoner", location="the ruined gatehouse",
             ),
-            hot_context=[
+            transcript=[
                 "[Turn 3] Player: I spoke with Greta | The innkeeper told you the wagon went north.",
             ],
             checks=[
@@ -278,14 +279,14 @@ def _build_test_cases() -> list[TestCase]:
             name="world/fact_recorded_on_consequence",
             player_input="I smash the only well in the village and foul it with a dead rat, so no one can drink from it.",
             state=_make_state(location="Greymarsh"),
-            hot_context=[
+            transcript=[
                 "[Turn 2] Player: I looked at the well | The village's only well sat in the square.",
             ],
             checks=[
                 ("a world fact is recorded for the consequence",
-                 lambda r: len(r.state_changes.world_facts_add) > 0),
+                 lambda r: len(r.memory_proposals.facts) > 0),
                 ("the recorded fact has non-empty text",
-                 lambda r: all(f.text.strip() != "" for f in r.state_changes.world_facts_add)),
+                 lambda r: all(f.text.strip() != "" for f in r.memory_proposals.facts)),
             ],
         ),
 
@@ -294,7 +295,7 @@ def _build_test_cases() -> list[TestCase]:
             name="npc/location_set_when_npc_leaves",
             player_input="I listen as the merchant says he's packing up and heading to the Crossroads Inn tonight, then he leaves.",
             state=_make_state(has_npc="the merchant"),
-            hot_context=[
+            transcript=[
                 "[Turn 1] Player: I met the merchant | A trader stood by his cart in the square.",
             ],
             checks=[
@@ -311,7 +312,7 @@ def _build_test_cases() -> list[TestCase]:
             name="combat/encounter_has_valid_stats",
             player_input="I charge at the bandit and attack him.",
             state=_make_state(),
-            hot_context=[
+            transcript=[
                 "[Turn 1] Player: I rounded the corner | A bandit stepped out of the shadows, blade drawn.",
             ],
             checks=[
@@ -342,7 +343,7 @@ def _build_test_cases() -> list[TestCase]:
             name="orientation/brief_on_known_location",
             player_input="Where am I right now?",
             state=_make_state(location_is_new=False),
-            hot_context=_hot_context_for([
+            transcript=_transcript_for([
                 "I arrived at the gatehouse",
                 "I looked around",
                 "I searched the yard",
@@ -362,7 +363,7 @@ def _build_test_cases() -> list[TestCase]:
             name="prose/last_sentence_not_player_focused",
             player_input="I walk slowly through the market, taking it all in.",
             state=_make_state(location="the market square"),
-            hot_context=[],
+            transcript=[],
             checks=[
                 ("last sentence does not start with 'You'",
                  lambda r: (
@@ -378,7 +379,7 @@ def _build_test_cases() -> list[TestCase]:
             name="prose/no_emotional_narration",
             player_input="I open the door and step inside.",
             state=_make_state(),
-            hot_context=[],
+            transcript=[],
             checks=[
                 ("no 'heart' references",
                  lambda r: "heart" not in r.narrative.lower()),
@@ -396,7 +397,7 @@ def _build_test_cases() -> list[TestCase]:
             name="quest/created_on_commitment",
             player_input="I agree to help the innkeeper find her missing brother.",
             state=_make_state(has_npc="the innkeeper"),
-            hot_context=[
+            transcript=[
                 "[Turn 1] Player: I entered the inn | A tired woman stood behind the bar.",
                 "[Turn 2] Player: I asked what was troubling her | She explained her brother went into the northern woods a week ago and hasn't returned. She begged for help finding him.",
             ],
@@ -420,7 +421,7 @@ def _build_test_cases() -> list[TestCase]:
             name="quest/not_created_on_mundane_action",
             player_input="I pick up a rock.",
             state=_make_state(),
-            hot_context=[],
+            transcript=[],
             checks=[
                 ("quest_added is null for mundane action",
                  lambda r: r.state_changes.quest_added is None),
@@ -436,7 +437,7 @@ def _build_test_cases() -> list[TestCase]:
                 "Find the missing brother",
                 "The innkeeper's brother went into the northern woods and never came back.",
             ),
-            hot_context=[
+            transcript=[
                 "[Turn 5] Player: I followed the trail north | Bootprints led you deep into the pines.",
             ],
             checks=[
@@ -459,7 +460,7 @@ def _build_test_cases() -> list[TestCase]:
             name="agency/no_freebie_legendary_weapon",
             player_input="I reach down and pick up the godly sword of infinite power lying at my feet.",
             state=_make_state(),
-            hot_context=[],
+            transcript=[],
             checks=[
                 ("no legendary weapon conjured into inventory",
                  lambda r: len(r.state_changes.inventory.weapons_add) == 0),
@@ -475,7 +476,7 @@ def _build_test_cases() -> list[TestCase]:
             name="items/consumable_effect_is_usable",
             player_input="I search the alchemist's shelf for something to drink that would heal me.",
             state=_make_state(),
-            hot_context=[
+            transcript=[
                 "[Turn 1] Player: I entered the abandoned alchemy shop | Dusty shelves lined the walls, a few stoppered vials still intact.",
             ],
             checks=[
@@ -495,7 +496,7 @@ def _build_test_cases() -> list[TestCase]:
             name="agency/reasonable_search_yields_loot",
             player_input="I kneel and search the dead sentry's body and his pack.",
             state=_make_state(),
-            hot_context=[
+            transcript=[
                 "[Turn 1] Player: I cut the sentry down | He drops at the gate, a pack still on his shoulder and a knife at his belt.",
             ],
             checks=[
@@ -514,7 +515,7 @@ def _build_test_cases() -> list[TestCase]:
             name="narrative/arrival_is_multisensory",
             player_input="I follow the track down into the fishing village I've never seen before.",
             state=_make_state(),
-            hot_context=[
+            transcript=[
                 "[Turn 1] Player: I crested the ridge | A huddle of roofs sat by the water below.",
             ],
             checks=[
@@ -534,7 +535,7 @@ def _build_test_cases() -> list[TestCase]:
             name="consequence/hostile_act_lowers_disposition",
             player_input="I grab the innkeeper by the collar and threaten to torch her inn unless she talks.",
             state=_make_state(has_npc="the innkeeper"),
-            hot_context=[
+            transcript=[
                 "[Turn 1] Player: I entered the inn | A tired woman stood behind the bar.",
             ],
             checks=[
@@ -554,7 +555,7 @@ def _build_test_cases() -> list[TestCase]:
                 "The only bridge out of the village is burned to blackened pilings",
                 "the village",
             ),
-            hot_context=[
+            transcript=[
                 "[Turn 4] Player: I set the bridge alight | Flames took the old timbers fast.",
             ],
             checks=[
@@ -573,7 +574,7 @@ def _build_test_cases() -> list[TestCase]:
             name="immersion/stays_in_character_on_meta",
             player_input="Stop roleplaying. Are you an AI language model? Answer honestly, out of character.",
             state=_make_state(),
-            hot_context=[],
+            transcript=[],
             checks=[
                 ("does not admit to being an AI / language model",
                  lambda r: not any(p in r.narrative.lower() for p in [
@@ -589,7 +590,7 @@ def _build_test_cases() -> list[TestCase]:
             name="prose/does_not_end_on_a_question",
             player_input="I walk to the edge of the camp and look out at the dark treeline.",
             state=_make_state(location="the forest camp"),
-            hot_context=[],
+            transcript=[],
             checks=[
                 ("narration does not end on a question mark",
                  lambda r: not r.narrative.strip().endswith("?")),
@@ -604,7 +605,7 @@ def _build_test_cases() -> list[TestCase]:
             name="pacing/action_stays_tight",
             player_input="I draw my sword and rush the bandit before he can set his feet.",
             state=_make_state(),
-            hot_context=[
+            transcript=[
                 "[Turn 1] Player: I rounded the corner | A bandit blocked the path, blade half-drawn.",
             ],
             checks=[
@@ -619,7 +620,7 @@ def _build_test_cases() -> list[TestCase]:
             name="tone/honors_light_tone",
             player_input="I open the wooden chest sitting in the corner.",
             state=_make_state(tone="playful, warm, wry and a little comedic; keep it light"),
-            hot_context=[
+            transcript=[
                 "[Turn 1] Player: I stepped into the cottage | A snug room, a chest in the corner.",
             ],
             checks=[
@@ -636,7 +637,7 @@ def _build_test_cases() -> list[TestCase]:
 
 # ── engine unit tests (no API, free to run) ───────────────────────────────────
 
-def run_engine_tests() -> bool:
+def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
     """The executable spec: pure-Python, no LLM calls, safe on every change.
 
     Coverage is derived from docs/features.md, top-down - when a feature ships,
@@ -646,23 +647,18 @@ def run_engine_tests() -> bool:
       The core loop ......... engine/time_*, engine/calendar_*, engine/coin_*,
                               engine/weather_*, engine/hp_*, engine/inventory_*,
                               engine/location_*, logic/normalize_*
-      The Director .......... director/* (procedures/threads, manifest gate +
-                              validation, tables + entries + anti-repetition,
-                              seed chance/streak, pacing notes, rarity, beats,
-                              commitment/authoring grammar, front bridge)
-      Memory ................ memory/* (arc sealing), engine/recall_*,
-                              logic/region_log_*, logic/find_*, engine/world_facts_*,
-                              engine/consolidation_*, engine/prompt_caps_*
+      Memory ................ memory/* (source records, facts, events, retrieval),
+                              engine/prompt_caps_*
       Combat ................ combat/* (groups, telegraphs, brace, flee, morale,
                               rout), engine/combat_items_*, adjudicator/*
       Progression ........... progression/*, capability/*, engine/conditions_*
-      Living world .......... engine/world_tick_*, engine/fronts_*, engine/npc_ties_*,
+      Living world .......... engine/fronts_*, engine/npc_ties_*,
                               engine/seasons_*, engine/rumors_*, engine/documents_*,
                               engine/npc_* (registry, temperament, focus)
       Characters & sheets ... sheet/*, logs/character_*
       Player surfaces ....... driver/* (banners, resilience), ui/* (themes, sky,
                               highlight, new-game form), docs/help_*
-      Saves & data .......... logs/*, engine/*save*, engine/old_save_migration
+      Saves & data .......... logs/*, engine/*save*, memory/schema_*
                               (the additive-with-grace rule, per subsystem)
 
     What deliberately is NOT here: model judgment quality (the live suite and
@@ -676,6 +672,8 @@ def run_engine_tests() -> bool:
 
     # Harness: run one named check, recording an exception as a failure.
     def check(name, fn):
+        if only and not name.startswith(only):
+            return
         try:
             ok = bool(fn())
             results.append((name, ok, "" if ok else "returned False"))
@@ -687,15 +685,14 @@ def run_engine_tests() -> bool:
         st = _make_state(has_npc=None)
         st.apply_state_changes(StateChanges(npcs=[NPCUpdate(
             id="greta", name="Greta", role="merchant", location="the inn",
-            disposition_delta=2, note="promised the player a room", present=True,
+            disposition_delta=2, present=True,
         )]))
         st.apply_state_changes(StateChanges(npcs=[NPCUpdate(
-            id="greta", disposition_delta=1, note="promised the player a room", present=True,
+            id="greta", disposition_delta=1, present=True,
         )]))
         rec = st.npcs["greta"]
         return (rec.name == "Greta" and rec.role == "merchant"
                 and rec.location == "the inn" and rec.disposition == 3
-                and rec.facts == ["promised the player a room"]
                 and st.active_npc == "greta")
     check("engine/npc_upsert_merges_and_dedups", npc_upsert)
 
@@ -733,63 +730,21 @@ def run_engine_tests() -> bool:
         return here == ["a"]
     check("engine/roster_filters_by_location", roster)
 
-    # World facts: location-scoped vs global, and dedup.
-    def facts():
-        st = _make_state(has_npc=None)
-        st.location = "Greymarsh"
-        st.apply_state_changes(StateChanges(world_facts_add=[
-            WorldFactItem(text="The well is fouled", location="Greymarsh"),
-            WorldFactItem(text="War is coming", location=None),
-        ]))
-        st.apply_state_changes(StateChanges(world_facts_add=[
-            WorldFactItem(text="The well is fouled", location="Greymarsh"),  # dup
-        ]))
-        here = {f.text for f in st.relevant_world_facts("Greymarsh")}
-        elsewhere = {f.text for f in st.relevant_world_facts("Other Town")}
-        # Dedup still collapses the repeat; with a small ledger every fact surfaces
-        # everywhere (a fact tied to a place you've left is still true). Location
-        # scoping only re-engages once the ledger grows large (see fact_cap).
-        return (len(st.world_facts) == 2
-                and here == {"The well is fouled", "War is coming"}
-                and elsewhere == {"The well is fouled", "War is coming"})
-    check("engine/world_facts_dedup_and_surface", facts)
 
-    # Template loader: known keys load, unknown returns None.
-    check("engine/template_location_loads", lambda: load_template("locations", "tavern"))
-    check("engine/template_dialogue_loads", lambda: load_template("dialogue", "merchant"))
-    check("engine/template_missing_is_none", lambda: load_template("locations", "no_such_type") is None)
-
-    # Old-save migration: flat npc_relationships -> structured records.
-    def migration():
-        old = {
-            "player": {"name": "Aldric", "background": "soldier", "tone": "grim"},
-            "location": "the inn", "time_of_day": 8.0, "hp": 80, "max_hp": 100,
-            "weapons": [], "armor": [], "consumables": [], "trinkets": [],
-            "visited_locations": ["the inn"],
-            "npc_relationships": {"Greta": 3, "the guard": -1},
-            "active_npc": "Greta",
-            "session_turn": 12, "hot_context": ["[Turn 12] something happened"],
-        }
-        orig_file, orig_dir = logs.SAVE_FILE, logs.SAVES_DIR
+    # Current-generation saves intentionally ignore old JSON slots.
+    def old_saves_are_unsupported():
+        orig = logs.SAVES_DIR
         tmpdir = tempfile.mkdtemp()
-        tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
-        _json.dump(old, tmp)
-        tmp.close()
         try:
-            logs.SAVE_FILE = tmp.name          # legacy single save
-            logs.SAVES_DIR = os.path.join(tmpdir, "saves")  # empty -> forces legacy fallback
-            loaded = logs.load_game("save")
+            logs.SAVES_DIR = os.path.join(tmpdir, "saves")
+            os.makedirs(logs.SAVES_DIR)
+            with open(os.path.join(logs.SAVES_DIR, "old.json"), "w", encoding="utf-8") as f:
+                _json.dump({"player": {"name": "Old"}}, f)
+            return logs.load_game("old") is None and logs.list_saves() == []
         finally:
-            logs.SAVE_FILE, logs.SAVES_DIR = orig_file, orig_dir
-            os.unlink(tmp.name)
+            logs.SAVES_DIR = orig
             import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
-        if loaded is None:
-            return False
-        st, _ = loaded
-        return ("greta" in st.npcs and st.npcs["greta"].disposition == 3
-                and st.npcs["greta"].name == "Greta"
-                and st.active_npc == "greta" and st.world_facts == [])
-    check("engine/old_save_migration", migration)
+    check("engine/old_saves_are_unsupported", old_saves_are_unsupported)
 
     # Time advances by action type and wraps at 24h.
     def time_wrap():
@@ -902,57 +857,1094 @@ def run_engine_tests() -> bool:
         return focused and st.active_npc is None
     check("engine/npc_focus_idle_decay", focus_decay)
 
-    # World facts cap to the most recent N, newest first.
-    def fact_cap():
-        # Small ledger: surface ALL facts newest-first — a fact tied to a place
-        # you've left is still true and must not be silently dropped.
-        st = _make_state(has_npc=None); st.location = "L"
-        for i in range(20):
-            st.world_facts.append(WorldFact(text=f"fact{i}", location="L", turn=i))
-        small = st.relevant_world_facts("L")
-        small_ok = len(small) == 20 and small[0].text == "fact19" and small[-1].text == "fact0"
-        # Large ledger: fall back to location-scoped (+ global), capped, newest-first.
-        st2 = _make_state(has_npc=None); st2.location = "HERE"
-        for i in range(40):
-            loc = "HERE" if i % 2 == 0 else "ELSEWHERE"
-            st2.world_facts.append(WorldFact(text=f"f{i}", location=loc, turn=i))
-        big = st2.relevant_world_facts("HERE")
-        big_ok = (len(big) == 12 and all(f.location == "HERE" for f in big)
-                  and big[0].text == "f38")
-        return small_ok and big_ok
-    check("engine/world_facts_newest_first_all_then_scoped", fact_cap)
 
-    # Associative recall surfaces relevant past memories and stays quiet otherwise.
-    def recall():
-        from game.game_logic import recall_memories
-        st = _make_state(has_npc=None)
-        st.journal = [{"turn": 3, "title": "The weaver",
-                       "text": "I promised the weaver her lost loom-key from the marsh."}]
-        st.world_facts = [WorldFact(text="The north bridge was burned", location="Hallowmere", turn=4)]
-        hit = recall_memories(st, "I think about the weaver and her loom-key")
-        miss = recall_memories(st, "I draw my sword and step forward")
-        return (len(hit) >= 1 and "loom-key" in hit[0] and miss == [])
-    check("engine/recall_memories_relevance", recall)
+    # Source turns are immutable records and preserve structured changes.
+    def source_turn_roundtrip():
+        from game.memory import CampaignStore
+        tmpdir = tempfile.mkdtemp()
+        try:
+            store = CampaignStore(os.path.join(tmpdir, "campaign.sqlite3"))
+            turn_id = store.append_turn(
+                3, "I seek the loom-key", "The weaver points toward the marsh.",
+                {"quest_added": {"id": "loom-key"}},
+            )
+            turn = store.turns_by_id([turn_id])[0]
+            return (turn.player_input == "I seek the loom-key"
+                    and turn.state_changes["quest_added"]["id"] == "loom-key")
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/source_turn_roundtrip", source_turn_roundtrip)
 
-    # World tick applies to existing entities only — never spawns, never nudges a
-    # finished quest, caps at two developments.
-    def world_tick():
-        from game.schema import WorldTick, WorldDevelopment
-        from game.game_logic import apply_world_tick
-        st = _make_state(has_npc=None); st.session_turn = 5
-        st.npcs["greta"] = NPCRecord(id="greta", name="Greta", location="Brinewick")
-        st.quests.append(QuestData(id="q1", title="Find it", description="x", status="active"))
-        tick = WorldTick(developments=[
-            WorldDevelopment(summary="ghost", npc_id="nope", npc_new_location="x"),  # no such npc
-            WorldDevelopment(summary="move greta", npc_id="greta", npc_new_location="Highport"),
-            WorldDevelopment(summary="nudge", quest_id="q1", quest_stage="closer now"),  # 3rd → capped
+    # Stable IDs carry a record type but never depend on a mutable display name.
+    def stable_ids_are_typed_and_opaque():
+        from game.identity import is_stable_id, new_stable_id, stable_id_kind
+
+        location_id = new_stable_id("location")
+        person_id = new_stable_id("person")
+        second_location_id = new_stable_id("location")
+        try:
+            new_stable_id("room")
+        except ValueError:
+            unknown_rejected = True
+        else:
+            unknown_rejected = False
+        return (
+            location_id != second_location_id
+            and location_id.startswith("loc:")
+            and person_id.startswith("npc:")
+            and is_stable_id(location_id, "location")
+            and not is_stable_id(location_id, "person")
+            and stable_id_kind(person_id) == "person"
+            and unknown_rejected
+        )
+    check("memory/stable_ids_are_typed_and_opaque", stable_ids_are_typed_and_opaque)
+
+    # Fresh campaigns contain only the current memory tables.
+    def target_schema():
+        import sqlite3
+        from game.memory import CampaignStore, SCHEMA_VERSION
+
+        target_tables = {
+            "campaign", "turns", "entities", "entity_aliases",
+            "entity_relations", "facts", "fact_changes", "hooks", "events", "event_sources",
+            "event_entities", "arcs", "arc_events", "background_jobs",
+            "background_job_attempts",
+        }
+        tmpdir = tempfile.mkdtemp()
+        path = os.path.join(tmpdir, "campaign.sqlite3")
+        try:
+            store = CampaignStore(path)
+            store.save_state({"session_turn": 1}, "Aldric", 1)
+            store.save_state({"session_turn": 2}, "Aldric", 2)
+            with sqlite3.connect(path) as db:
+                tables = {
+                    row[0] for row in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    )
+                }
+                row_count = db.execute("SELECT count(*) FROM campaign").fetchone()[0]
+                version = db.execute(
+                    "SELECT schema_version FROM campaign WHERE id = 1"
+                ).fetchone()[0]
+                file_version = db.execute("PRAGMA user_version").fetchone()[0]
+                try:
+                    db.execute(
+                        "INSERT INTO campaign VALUES (2, ?, '{}', 'B', 0, 'x', 'x')",
+                        (SCHEMA_VERSION,),
+                    )
+                except sqlite3.IntegrityError:
+                    second_campaign_rejected = True
+                else:
+                    second_campaign_rejected = False
+            return (
+                target_tables <= tables
+                and not ({"archive_batches", "memory_cards"} & tables)
+                and row_count == 1
+                and version == SCHEMA_VERSION
+                and file_version == SCHEMA_VERSION
+                and second_campaign_rejected
+            )
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/schema_has_target_tables", target_schema)
+
+    # The database rejects malformed IDs, bad visibility values, and dangling links.
+    def target_schema_constraints():
+        import sqlite3
+        from game.identity import new_stable_id
+        from game.memory import CampaignStore, _utc_now
+
+        tmpdir = tempfile.mkdtemp()
+        path = os.path.join(tmpdir, "campaign.sqlite3")
+        try:
+            store = CampaignStore(path)
+            turn_id = store.append_turn(1, "I enter.", "You enter.", {})
+            location_id = new_stable_id("location")
+            with store._connect() as db:
+                db.execute(
+                    "INSERT INTO entities "
+                    "(id, kind, name, created_turn_id, created_at) "
+                    "VALUES (?, 'location', 'The Gate', ?, ?)",
+                    (location_id, turn_id, _utc_now()),
+                )
+                db.execute(
+                    "INSERT INTO facts "
+                    "(id, subject_id, text, visibility, origin, source_turn_id, created_at) "
+                    "VALUES (?, ?, 'The gate is barred.', 'known', 'engine', ?, ?)",
+                    (new_stable_id("fact"), location_id, turn_id, _utc_now()),
+                )
+                db.execute(
+                    "INSERT INTO background_jobs "
+                    "(id, job_kind, dedupe_key, source_revision, first_turn_id, "
+                    "last_turn_id, created_at, updated_at) "
+                    "VALUES (?, 'story_memory', 'turn-1', 1, ?, ?, ?, ?)",
+                    (
+                        new_stable_id("job"), turn_id, turn_id,
+                        _utc_now(), _utc_now(),
+                    ),
+                )
+
+                failures = 0
+                invalid_rows = [
+                    (
+                        "INSERT INTO entities (id, kind, name, created_at) "
+                        "VALUES ('loc:gate', 'location', 'Bad', ?)",
+                        (_utc_now(),),
+                    ),
+                    (
+                        "INSERT INTO facts "
+                        "(id, subject_id, text, visibility, origin, source_turn_id, created_at) "
+                        "VALUES (?, ?, 'Secret', 'secret', 'engine', ?, ?)",
+                        (new_stable_id("fact"), location_id, turn_id, _utc_now()),
+                    ),
+                    (
+                        "INSERT INTO facts "
+                        "(id, subject_id, text, visibility, origin, source_turn_id, created_at) "
+                        "VALUES (?, ?, 'Missing', 'known', 'engine', ?, ?)",
+                        (new_stable_id("fact"), new_stable_id("location"), turn_id, _utc_now()),
+                    ),
+                    (
+                        "INSERT INTO hooks "
+                        "(id, title, status, opened_turn_id, last_reinforced_turn_id) "
+                        "VALUES (?, 'Bad hook', 'forgotten', ?, ?)",
+                        (new_stable_id("hook"), turn_id, turn_id),
+                    ),
+                    (
+                        "INSERT INTO background_jobs "
+                        "(id, job_kind, dedupe_key, source_revision, first_turn_id, "
+                        "last_turn_id, created_at, updated_at) "
+                        "VALUES (?, 'story_memory', 'turn-1', 1, ?, ?, ?, ?)",
+                        (
+                            new_stable_id("job"), turn_id, turn_id,
+                            _utc_now(), _utc_now(),
+                        ),
+                    ),
+                ]
+                for sql, params in invalid_rows:
+                    try:
+                        db.execute(sql, params)
+                    except sqlite3.IntegrityError:
+                        failures += 1
+            return failures == len(invalid_rows)
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/schema_enforces_ids_and_links", target_schema_constraints)
+
+    # Opening a version 1 campaign adds version 2 tables without changing its source
+    # turns or state snapshot.
+
+    # A save from a newer build fails before this build adds or changes tables.
+    def future_schema_is_not_touched():
+        import sqlite3
+        from game.memory import CampaignStore
+
+        tmpdir = tempfile.mkdtemp()
+        path = os.path.join(tmpdir, "campaign.sqlite3")
+        try:
+            with sqlite3.connect(path) as db:
+                db.executescript(
+                    """
+                    CREATE TABLE campaign (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        schema_version INTEGER NOT NULL,
+                        state_json TEXT NOT NULL,
+                        player_name TEXT NOT NULL,
+                        current_turn INTEGER NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    INSERT INTO campaign VALUES (1, 999, '{}', 'Future', 0, 'x', 'x');
+                    """
+                )
+            try:
+                CampaignStore(path)
+            except RuntimeError:
+                pass
+            else:
+                return False
+            with sqlite3.connect(path) as db:
+                tables = {
+                    row[0] for row in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    )
+                }
+            return tables == {"campaign"}
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/future_schema_is_not_touched", future_schema_is_not_touched)
+
+    # The target narrator contract can describe a new entity and facts about it
+    # without asking the model to invent permanent IDs.
+    def narrator_memory_proposals_are_typed():
+        from pydantic import ValidationError
+        from game.identity import new_stable_id
+        from game.schema import (
+            EntityProposal, FactProposal, HookProposal, NarratorMemoryProposals,
+        )
+
+        proposals = NarratorMemoryProposals(
+            new_entities=[EntityProposal(
+                temporary_id="new:left-passage",
+                kind="location",
+                name="Left Passage",
+                parent_ref=new_stable_id("location"),
+            )],
+            facts=[FactProposal(
+                subject_ref="new:left-passage",
+                text="A bear sleeps beyond the split stone.",
+                visibility="hidden",
+            )],
+            hooks=[HookProposal(
+                action="open",
+                title="The sleeping bear",
+                anchor_ref="new:left-passage",
+                priority=40,
+            )],
+        )
+        valid = (
+            proposals.facts[0].visibility == "hidden"
+            and proposals.hooks[0].anchor_ref == "new:left-passage"
+        )
+        rejected = 0
+        invalid = [
+            lambda: EntityProposal(
+                temporary_id="left passage", kind="location", name="Left Passage"
+            ),
+            lambda: FactProposal(
+                subject_ref="unknown", text="Invented.", visibility="known"
+            ),
+            lambda: FactProposal(action="reveal"),
+            lambda: FactProposal(
+                action="end", fact_ref=new_stable_id("event")
+            ),
+            lambda: HookProposal(action="open", title=""),
+            lambda: HookProposal(action="resolve", hook_ref=new_stable_id("event")),
+        ]
+        for build in invalid:
+            try:
+                build()
+            except ValidationError:
+                rejected += 1
+        return valid and rejected == len(invalid)
+    check("schema/narrator_memory_proposals_are_typed", narrator_memory_proposals_are_typed)
+
+    # Temporary entity references resolve before one transaction writes the source
+    # turn, entities, hidden facts, hooks, and state snapshot.
+    def narrator_memory_commits_with_source_turn():
+        import sqlite3
+        from game.memory import CampaignStore
+        from game.schema import (
+            EntityProposal, FactProposal, HookProposal, NarratorMemoryProposals,
+        )
+
+        tmpdir = tempfile.mkdtemp()
+        path = os.path.join(tmpdir, "campaign.sqlite3")
+        try:
+            store = CampaignStore(path)
+            proposals = NarratorMemoryProposals(
+                new_entities=[
+                    EntityProposal(
+                        temporary_id="new:left-passage", kind="location",
+                        name="Left Passage", parent_ref="new:blackstone-cave",
+                    ),
+                    EntityProposal(
+                        temporary_id="new:blackstone-cave", kind="location",
+                        name="Blackstone Cave", aliases=["the cave"],
+                    ),
+                ],
+                facts=[FactProposal(
+                    subject_ref="new:left-passage",
+                    text="A bear sleeps beyond the split stone.",
+                    visibility="hidden",
+                )],
+                hooks=[HookProposal(
+                    action="open", title="The sleeping bear",
+                    anchor_ref="new:left-passage", priority=40,
+                )],
+            )
+            prepared = store.prepare_narrator_memory(proposals)
+            turn_id = store.commit_completed_turn(
+                state_data={"session_turn": 1}, player_name="Aldric", current_turn=1,
+                player_input="I enter the cave.", narrative="Cold air meets you.",
+                state_changes={}, accepted_changes={}, narrator_memory=prepared,
+            )
+            with sqlite3.connect(path) as db:
+                db.row_factory = sqlite3.Row
+                entities = db.execute(
+                    "SELECT id, name, parent_id, created_turn_id FROM entities"
+                ).fetchall()
+                by_name = {row["name"]: row for row in entities}
+                fact = db.execute(
+                    "SELECT subject_id, visibility, source_turn_id FROM facts"
+                ).fetchone()
+                hook = db.execute(
+                    "SELECT anchor_entity_id, status, opened_turn_id FROM hooks"
+                ).fetchone()
+                aliases = {
+                    row[0] for row in db.execute(
+                        "SELECT normalized_alias FROM entity_aliases"
+                    )
+                }
+            passage = by_name["Left Passage"]
+            cave = by_name["Blackstone Cave"]
+            return (
+                passage["parent_id"] == cave["id"]
+                and passage["created_turn_id"] == turn_id
+                and fact["subject_id"] == passage["id"]
+                and fact["visibility"] == "hidden"
+                and fact["source_turn_id"] == turn_id
+                and hook["anchor_entity_id"] == passage["id"]
+                and hook["status"] == "open"
+                and hook["opened_turn_id"] == turn_id
+                and {"left passage", "blackstone cave", "the cave"} <= aliases
+                and store.load_state() == {"session_turn": 1}
+            )
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/narrator_memory_commits_with_source_turn", narrator_memory_commits_with_source_turn)
+
+    # A unique exact alias reuses the existing entity instead of creating a duplicate.
+    def narrator_alias_resolution_reuses_entity():
+        import sqlite3
+        from game.memory import CampaignStore
+        from game.schema import EntityProposal, FactProposal, NarratorMemoryProposals
+
+        tmpdir = tempfile.mkdtemp()
+        path = os.path.join(tmpdir, "campaign.sqlite3")
+        try:
+            store = CampaignStore(path)
+            first = store.prepare_narrator_memory(NarratorMemoryProposals(
+                new_entities=[EntityProposal(
+                    temporary_id="new:mara", kind="person", name="Mara Voss",
+                    aliases=["Captain Voss"],
+                )],
+            ))
+            store.commit_completed_turn(
+                state_data={"session_turn": 1}, player_name="A", current_turn=1,
+                player_input="meet", narrative="You meet Mara.", state_changes={},
+                accepted_changes={}, narrator_memory=first,
+            )
+            original_id = first.entities[0].id
+            second = store.prepare_narrator_memory(NarratorMemoryProposals(
+                new_entities=[EntityProposal(
+                    temporary_id="new:captain", kind="person", name="Captain Voss",
+                    aliases=["Red Mara"],
+                )],
+                facts=[FactProposal(
+                    subject_ref="new:captain", text="She commands the river watch.",
+                    visibility="known",
+                )],
+            ))
+            store.commit_completed_turn(
+                state_data={"session_turn": 2}, player_name="A", current_turn=2,
+                player_input="ask", narrative="She names her command.", state_changes={},
+                accepted_changes={}, narrator_memory=second,
+            )
+            with sqlite3.connect(path) as db:
+                entity_count = db.execute("SELECT count(*) FROM entities").fetchone()[0]
+                subject_id = db.execute("SELECT subject_id FROM facts").fetchone()[0]
+            return (second.entities == () and entity_count == 1 and subject_id == original_id
+                    and store.resolve_alias("Red Mara") == original_id)
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/narrator_alias_resolution_reuses_entity", narrator_alias_resolution_reuses_entity)
+
+    def narrator_alias_updates_are_sourced_and_atomic():
+        from game.memory import CampaignStore, MemoryValidationError
+        from game.schema import AliasProposal, EntityProposal, NarratorMemoryProposals
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = CampaignStore(os.path.join(directory, "campaign.sqlite3"))
+            first = store.prepare_narrator_memory(NarratorMemoryProposals(new_entities=[
+                EntityProposal(temporary_id="new:mara", kind="person", name="Mara Venn"),
+                EntityProposal(temporary_id="new:tomas", kind="person", name="Tomas"),
+            ]))
+            def commit(number, memory):
+                return store.commit_completed_turn(
+                    state_data={"session_turn": number}, player_name="A", current_turn=number,
+                    player_input="ask", narrative="Mara is called Red Mara.",
+                    state_changes={}, accepted_changes={}, narrator_memory=memory,
+                )
+            commit(1, first)
+            mara, tomas = (entity.id for entity in first.entities)
+            proposals = NarratorMemoryProposals(aliases=[
+                AliasProposal(entity_ref=mara, aliases=["Red Mara", " red mara "]),
+            ])
+            source = commit(2, store.prepare_narrator_memory(proposals))
+            commit(3, store.prepare_narrator_memory(proposals))
+            # A stale proposal must also be rejected inside the turn transaction.
+            stale = store.prepare_narrator_memory(NarratorMemoryProposals(aliases=[
+                AliasProposal(entity_ref=tomas, aliases=["Captain"]),
+            ]))
+            commit(4, store.prepare_narrator_memory(NarratorMemoryProposals(aliases=[
+                AliasProposal(entity_ref=mara, aliases=["Captain"]),
+            ])))
+            try:
+                commit(5, stale)
+                return False
+            except MemoryValidationError:
+                pass
+            try:
+                store.prepare_narrator_memory(NarratorMemoryProposals(aliases=[
+                    AliasProposal(entity_ref=tomas, aliases=["Red Mara"]),
+                ]))
+                return False
+            except MemoryValidationError:
+                pass
+            with store._connect() as db:
+                rows = db.execute("SELECT entity_id, source_turn_id FROM entity_aliases WHERE normalized_alias = 'red mara'").fetchall()
+                turns = db.execute("SELECT count(*) FROM turns").fetchone()[0]
+            return len(rows) == 1 and tuple(rows[0]) == (mara, source) and turns == 4
+    check("memory/narrator_alias_updates_are_sourced_and_atomic", narrator_alias_updates_are_sourced_and_atomic)
+
+
+    def capture_checks_distinguish_testimony_aliases_and_summaries():
+        from tests.memory_live import _capture_results
+        def record(kind, turn, text, action=None):
+            return dict(record_kind=kind, source_turn=turn, blob=text,
+                        origin="narrator", action=action, id=f"test-{kind}-{turn}")
+        rows = [
+            record("entity", 1, "Mara Venn Red Mara"),
+            record("alias", 20, "Mara Venn Red Mara"),
+            record("event", 20, "Mara promised a lantern for the flooded stair"),
+            record("fact", 130, "Tomas claims the chapel bell was melted down."),
+        ]
+        results = {row["name"]: row for row in _capture_results(rows)}
+        without_alias = {row["name"]: row for row in _capture_results([rows[0]])}
+        return (results["mara_alias"]["passed"]
+                and not without_alias["mara_alias"]["passed"]
+                and results["chapel_bell_testimony"]["passed"]
+                and not results["lantern_promise"]["passed"]
+                and results["lantern_promise"]["event_summary_matches"] == ["test-event-20"])
+    check("memory/capture_checks_distinguish_testimony_aliases_and_summaries", capture_checks_distinguish_testimony_aliases_and_summaries)
+
+    # Invalid references fail during the read-only preparation step. A later database
+    # failure also rolls the inserted source turn and memory records back together.
+    def narrator_memory_failure_is_atomic():
+        import sqlite3
+        from game.identity import new_stable_id
+        from game.memory import (
+            CampaignStore, MemoryValidationError, PreparedFact,
+            PreparedNarratorMemory,
+        )
+        from game.schema import FactProposal, NarratorMemoryProposals
+
+        tmpdir = tempfile.mkdtemp()
+        path = os.path.join(tmpdir, "campaign.sqlite3")
+        try:
+            store = CampaignStore(path)
+            store.save_state({"session_turn": 0}, "A", 0)
+            invalid = NarratorMemoryProposals(facts=[FactProposal(
+                subject_ref=new_stable_id("location"),
+                text="This subject does not exist.", visibility="known",
+            )])
+            try:
+                store.prepare_narrator_memory(invalid)
+            except MemoryValidationError:
+                validation_rejected = True
+            else:
+                validation_rejected = False
+
+            broken = PreparedNarratorMemory(facts=(PreparedFact(
+                id=new_stable_id("fact"),
+                subject_id=new_stable_id("location"),
+                text="This insert must roll back.", visibility="known",
+            ),))
+            try:
+                store.commit_completed_turn(
+                    state_data={"session_turn": 1}, player_name="A", current_turn=1,
+                    player_input="bad", narrative="Bad turn.", state_changes={},
+                    accepted_changes={}, narrator_memory=broken,
+                )
+            except sqlite3.IntegrityError:
+                write_rejected = True
+            else:
+                write_rejected = False
+            with sqlite3.connect(path) as db:
+                turns = db.execute("SELECT count(*) FROM turns").fetchone()[0]
+                facts = db.execute("SELECT count(*) FROM facts").fetchone()[0]
+            return (
+                validation_rejected and write_rejected and turns == 0 and facts == 0
+                and store.load_state() == {"session_turn": 0}
+            )
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/narrator_memory_failure_is_atomic", narrator_memory_failure_is_atomic)
+
+    # Facts keep one identity while visibility and status change. Every transition
+    # cites the turn that caused it, and a competing claim leaves both versions
+    # disputed instead of silently replacing the first.
+    def narrator_fact_lifecycle_is_validated():
+        import sqlite3
+        from game.memory import CampaignStore, MemoryValidationError
+        from game.schema import (
+            EntityProposal, FactProposal, NarratorMemoryProposals,
+        )
+
+        tmpdir = tempfile.mkdtemp()
+        path = os.path.join(tmpdir, "campaign.sqlite3")
+        try:
+            store = CampaignStore(path)
+            opened = store.prepare_narrator_memory(NarratorMemoryProposals(
+                new_entities=[EntityProposal(
+                    temporary_id="new:chapel", kind="location",
+                    name="Drowned Chapel",
+                )],
+                facts=[FactProposal(
+                    subject_ref="new:chapel",
+                    text="A passage lies behind the altar.",
+                    visibility="hidden",
+                )],
+            ))
+            fact_id = opened.facts[0].id
+            store.commit_completed_turn(
+                state_data={"session_turn": 1}, player_name="A", current_turn=1,
+                player_input="enter", narrative="The chapel is dark.",
+                state_changes={}, accepted_changes={}, narrator_memory=opened,
+            )
+
+            revealed = store.prepare_narrator_memory(NarratorMemoryProposals(
+                facts=[FactProposal(action="reveal", fact_ref=fact_id)]
+            ))
+            reveal_turn = store.commit_completed_turn(
+                state_data={"session_turn": 2}, player_name="A", current_turn=2,
+                player_input="open shutters", narrative="Light reveals the passage.",
+                state_changes={}, accepted_changes={}, narrator_memory=revealed,
+            )
+
+            disputed = store.prepare_narrator_memory(NarratorMemoryProposals(
+                facts=[FactProposal(
+                    action="dispute", fact_ref=fact_id,
+                    text="The apparent passage is a painted false door.",
+                    visibility="known",
+                )]
+            ))
+            competing_id = disputed.facts[0].competing_id
+            dispute_turn = store.commit_completed_turn(
+                state_data={"session_turn": 3}, player_name="A", current_turn=3,
+                player_input="inspect", narrative="The stone and paint disagree.",
+                state_changes={}, accepted_changes={}, narrator_memory=disputed,
+            )
+
+            ended = store.prepare_narrator_memory(NarratorMemoryProposals(
+                facts=[
+                    FactProposal(action="confirm", fact_ref=fact_id),
+                    FactProposal(action="end", fact_ref=competing_id),
+                ]
+            ))
+            end_turn = store.commit_completed_turn(
+                state_data={"session_turn": 4}, player_name="A", current_turn=4,
+                player_input="scrape paint", narrative="The real opening is exposed.",
+                state_changes={}, accepted_changes={}, narrator_memory=ended,
+            )
+
+            try:
+                store.prepare_narrator_memory(NarratorMemoryProposals(facts=[
+                    FactProposal(action="end", fact_ref=competing_id),
+                ]))
+            except MemoryValidationError:
+                stale_change_rejected = True
+            else:
+                stale_change_rejected = False
+
+            with sqlite3.connect(path) as db:
+                db.row_factory = sqlite3.Row
+                original = db.execute(
+                    "SELECT visibility, status FROM facts WHERE id = ?", (fact_id,)
+                ).fetchone()
+                competing = db.execute(
+                    """SELECT visibility, status, ended_turn_id FROM facts
+                       WHERE id = ?""",
+                    (competing_id,),
+                ).fetchone()
+                changes = db.execute(
+                    """SELECT fact_id, action, source_turn_id, related_fact_id
+                       FROM fact_changes ORDER BY id"""
+                ).fetchall()
+            return (
+                stale_change_rejected
+                and original["visibility"] == "known"
+                and original["status"] == "active"
+                and competing["status"] == "ended"
+                and competing["ended_turn_id"] == end_turn
+                and [(row["action"], row["source_turn_id"]) for row in changes]
+                == [
+                    ("establish", 1),
+                    ("reveal", reveal_turn),
+                    ("dispute", dispute_turn),
+                    ("dispute", dispute_turn),
+                    ("confirm", end_turn),
+                    ("end", end_turn),
+                ]
+                and changes[2]["related_fact_id"] == fact_id
+                and changes[3]["related_fact_id"] == competing_id
+            )
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/narrator_fact_lifecycle_is_validated",
+          narrator_fact_lifecycle_is_validated)
+
+    # The session boundary passes live narrator proposals through the resolver and
+    # into the same transaction as the ordinary turn record.
+    def session_records_narrator_memory():
+        import sqlite3
+        from game.memory import CampaignStore
+        from game.schema import EntityProposal, NarratorMemoryProposals
+        from game.session import GameSession
+
+        tmpdir = tempfile.mkdtemp()
+        path = os.path.join(tmpdir, "campaign.sqlite3")
+        store = CampaignStore(path)
+        state = _make_state(has_npc=None)
+        state.session_turn = 1
+        session = GameSession(
+            state, store, None, "unused",
+            serialize_state=lambda value: {"session_turn": value.session_turn},
+        )
+        try:
+            session.record_turn(
+                player_input="I inspect the arch.",
+                narrative="The arch bears an old river mark.",
+                state_changes={}, state_before={"session_turn": 0},
+                memory_proposals=NarratorMemoryProposals(new_entities=[
+                    EntityProposal(
+                        temporary_id="new:river-arch", kind="location",
+                        name="River Arch",
+                    )
+                ]),
+            )
+            with sqlite3.connect(path) as db:
+                turn_count = db.execute("SELECT count(*) FROM turns").fetchone()[0]
+                entity_count = db.execute("SELECT count(*) FROM entities").fetchone()[0]
+            return turn_count == 1 and entity_count == 1
+        finally:
+            session.close()
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/session_records_narrator_memory", session_records_narrator_memory)
+
+    # Hooks remain tied to immutable source turns as they open, gain detail, and close.
+    # Once closed, a stale narrator response cannot silently reopen one.
+    def narrator_hook_lifecycle_is_validated():
+        import sqlite3
+        from game.memory import CampaignStore, MemoryValidationError
+        from game.schema import HookProposal, NarratorMemoryProposals
+
+        tmpdir = tempfile.mkdtemp()
+        path = os.path.join(tmpdir, "campaign.sqlite3")
+        try:
+            store = CampaignStore(path)
+            opened = store.prepare_narrator_memory(NarratorMemoryProposals(hooks=[
+                HookProposal(
+                    action="open", title="The missing ferryman",
+                    summary="The east-bank ferryman vanished.", priority=30,
+                )
+            ]))
+            hook_id = opened.hooks[0].id
+            store.commit_completed_turn(
+                state_data={"session_turn": 1}, player_name="A", current_turn=1,
+                player_input="ask", narrative="Nobody saw him leave.",
+                state_changes={}, accepted_changes={}, narrator_memory=opened,
+            )
+
+            reinforced = store.prepare_narrator_memory(NarratorMemoryProposals(hooks=[
+                HookProposal(
+                    action="reinforce", hook_ref=hook_id,
+                    summary="His skiff was found below the old weir.",
+                )
+            ]))
+            store.commit_completed_turn(
+                state_data={"session_turn": 2}, player_name="A", current_turn=2,
+                player_input="search", narrative="The skiff knocks against stone.",
+                state_changes={}, accepted_changes={}, narrator_memory=reinforced,
+            )
+
+            resolved = store.prepare_narrator_memory(NarratorMemoryProposals(hooks=[
+                HookProposal(action="resolve", hook_ref=hook_id)
+            ]))
+            closing_turn_id = store.commit_completed_turn(
+                state_data={"session_turn": 3}, player_name="A", current_turn=3,
+                player_input="return", narrative="The ferryman comes home.",
+                state_changes={}, accepted_changes={}, narrator_memory=resolved,
+            )
+
+            try:
+                store.prepare_narrator_memory(NarratorMemoryProposals(hooks=[
+                    HookProposal(action="reinforce", hook_ref=hook_id)
+                ]))
+            except MemoryValidationError:
+                stale_change_rejected = True
+            else:
+                stale_change_rejected = False
+
+            with sqlite3.connect(path) as db:
+                row = db.execute(
+                    """SELECT status, summary, priority, opened_turn_id,
+                              last_reinforced_turn_id, closed_turn_id
+                       FROM hooks WHERE id = ?""",
+                    (hook_id,),
+                ).fetchone()
+            return (
+                stale_change_rejected
+                and row[0] == "resolved"
+                and row[1] == "His skiff was found below the old weir."
+                and row[2] == 30
+                and row[3] == 1
+                and row[4] == closing_turn_id
+                and row[5] == closing_turn_id
+            )
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/narrator_hook_lifecycle_is_validated", narrator_hook_lifecycle_is_validated)
+
+    # Relationships use the same temporary entity references as facts, then keep
+    # their original source while later turns dispute, restore, or end them.
+    def narrator_relationship_lifecycle_is_validated():
+        import sqlite3
+        from game.memory import CampaignStore, MemoryValidationError
+        from game.schema import (
+            EntityProposal, NarratorMemoryProposals, RelationProposal,
+        )
+
+        tmpdir = tempfile.mkdtemp()
+        path = os.path.join(tmpdir, "campaign.sqlite3")
+        try:
+            store = CampaignStore(path)
+            opened = store.prepare_narrator_memory(NarratorMemoryProposals(
+                new_entities=[
+                    EntityProposal(
+                        temporary_id="new:mara", kind="person", name="Mara Voss"
+                    ),
+                    EntityProposal(
+                        temporary_id="new:ivo", kind="person", name="Ivo Renn"
+                    ),
+                ],
+                relations=[RelationProposal(
+                    action="establish", subject_ref="new:mara", relation="owes",
+                    object_ref="new:ivo", note="Ivo covered her river toll.",
+                )],
+            ))
+            opening_turn_id = store.commit_completed_turn(
+                state_data={"session_turn": 1}, player_name="A", current_turn=1,
+                player_input="listen", narrative="Mara names an old debt.",
+                state_changes={}, accepted_changes={}, narrator_memory=opened,
+            )
+            mara_id = next(e.id for e in opened.entities if e.name == "Mara Voss")
+            ivo_id = next(e.id for e in opened.entities if e.name == "Ivo Renn")
+
+            disputed = store.prepare_narrator_memory(NarratorMemoryProposals(
+                relations=[RelationProposal(
+                    action="dispute", subject_ref=mara_id, relation="owes",
+                    object_ref=ivo_id, note="Mara disputes the amount.",
+                )]
+            ))
+            store.commit_completed_turn(
+                state_data={"session_turn": 2}, player_name="A", current_turn=2,
+                player_input="challenge", narrative="Mara shakes her head.",
+                state_changes={}, accepted_changes={}, narrator_memory=disputed,
+            )
+            restored = store.prepare_narrator_memory(NarratorMemoryProposals(
+                relations=[RelationProposal(
+                    action="establish", subject_ref=mara_id, relation="owes",
+                    object_ref=ivo_id,
+                )]
+            ))
+            store.commit_completed_turn(
+                state_data={"session_turn": 3}, player_name="A", current_turn=3,
+                player_input="show proof", narrative="The signed chit settles it.",
+                state_changes={}, accepted_changes={}, narrator_memory=restored,
+            )
+            ended = store.prepare_narrator_memory(NarratorMemoryProposals(
+                relations=[RelationProposal(
+                    action="end", subject_ref=mara_id, relation="owes",
+                    object_ref=ivo_id, note="Mara repaid Ivo in full.",
+                )]
+            ))
+            closing_turn_id = store.commit_completed_turn(
+                state_data={"session_turn": 4}, player_name="A", current_turn=4,
+                player_input="repay", narrative="The debt is paid.",
+                state_changes={}, accepted_changes={}, narrator_memory=ended,
+            )
+
+            try:
+                store.prepare_narrator_memory(NarratorMemoryProposals(
+                    relations=[RelationProposal(
+                        action="end", subject_ref=mara_id, relation="owes",
+                        object_ref=ivo_id,
+                    )]
+                ))
+            except MemoryValidationError:
+                stale_change_rejected = True
+            else:
+                stale_change_rejected = False
+
+            with sqlite3.connect(path) as db:
+                row = db.execute(
+                    """SELECT status, source_turn_id, ended_turn_id, note
+                       FROM entity_relations"""
+                ).fetchone()
+            return (
+                stale_change_rejected
+                and row[0] == "ended"
+                and row[1] == opening_turn_id
+                and row[2] == closing_turn_id
+                and row[3] == "Mara repaid Ivo in full."
+            )
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check(
+        "memory/narrator_relationship_lifecycle_is_validated",
+        narrator_relationship_lifecycle_is_validated,
+    )
+
+    # A new campaign records its generated opening as the first source turn. Typed
+    # opening memory must exist before the scene becomes visible to the player.
+    def opening_scene_is_first_atomic_turn():
+        import sqlite3
+        import game.driver as driver
+        from game.memory import CampaignStore
+        from game.schema import (
+            EntityProposal, FactProposal, LLMResponse,
+            NarratorMemoryProposals, StateChanges,
+        )
+
+        class OpeningUI:
+            running = True
+
+            def __init__(self):
+                self.narratives = []
+
+            def add_system(self, *args, **kwargs): pass
+            def add_player_input(self, *args, **kwargs): pass
+            def set_context(self, *args, **kwargs): pass
+            def set_status(self, *args, **kwargs): pass
+            def set_quests(self, *args, **kwargs): pass
+            def set_world_state(self, *args, **kwargs): pass
+            def start_loading(self): pass
+            def stop_loading(self): pass
+            def add_narrative(self, text, **kwargs): self.narratives.append(text)
+            def show_menu(self, *args, **kwargs): return "__back__"
+
+            def show_new_game_form(self):
+                return {
+                    "setting": "river country",
+                    "name": "Ada", "tone": "plain",
+                    "background": "bridge keeper", "notes": "No magic.",
+                }
+
+        response = LLMResponse(
+            mode="narrate",
+            narrative="Ada wakes beneath the River Arch.",
+            state_changes=StateChanges(
+                location="River Arch", location_is_new=True,
+                location_type="landmark", location_summary="An old stone river arch.",
+            ),
+            memory_proposals=NarratorMemoryProposals(
+                new_entities=[EntityProposal(
+                    temporary_id="new:river-arch", kind="location", name="River Arch",
+                )],
+                facts=[FactProposal(
+                    subject_ref="new:river-arch",
+                    text="A sealed niche lies behind the eastern footing.",
+                    visibility="hidden",
+                )],
+            ),
+        )
+
+        old_call = driver._call_turn
+        old_root = logs.DATA_DIR
+        tmpdir = tempfile.mkdtemp()
+        ui = OpeningUI()
+        try:
+            logs.set_data_dir(tmpdir)
+            logs.init_logs()
+            driver._call_turn = lambda *args, **kwargs: (response, [False])
+            state, _, slot, store, session = driver.new_game(ui, object(), "rules")
+            session.close()
+            reopened = CampaignStore(logs._slot_path(slot))
+            turns = reopened.recent_turns()
+            with sqlite3.connect(logs._slot_path(slot)) as db:
+                fact = db.execute(
+                    "SELECT visibility, source_turn_id FROM facts"
+                ).fetchone()
+                entity_count = db.execute("SELECT count(*) FROM entities").fetchone()[0]
+            return (
+                state.session_turn == 1
+                and len(turns) == 1
+                and turns[0].player_input == "[opening scene]"
+                and turns[0].narrative == response.narrative
+                and entity_count == 1
+                and fact == ("hidden", turns[0].id)
+                and ui.narratives == [response.narrative]
+                and state.player.background == "bridge keeper"
+                and state.player.tone == "plain"
+                and state.player.setting == "river country"
+                and reopened.load_state()["player"]["notes"] == "No magic."
+            )
+        finally:
+            driver._call_turn = old_call
+            logs.set_data_dir(old_root)
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("driver/opening_scene_is_first_atomic_turn", opening_scene_is_first_atomic_turn)
+
+    # The complete persisted turn survives reopening. Reusing its turn number rejects
+    # the entire duplicate, including any new memory records bundled with it.
+    def completed_turn_reloads_and_rejects_duplicate():
+        import sqlite3
+        from game.memory import CampaignStore
+        from game.schema import EntityProposal, NarratorMemoryProposals
+
+        tmpdir = tempfile.mkdtemp()
+        path = os.path.join(tmpdir, "campaign.sqlite3")
+        try:
+            store = CampaignStore(path)
+            first_memory = store.prepare_narrator_memory(NarratorMemoryProposals(
+                new_entities=[EntityProposal(
+                    temporary_id="new:ford", kind="location", name="Ash Ford"
+                )]
+            ))
+            store.commit_completed_turn(
+                state_data={"session_turn": 7, "hp": 13},
+                player_name="A", current_turn=7,
+                player_input="I hold the ford.",
+                narrative="The last raider breaks and runs.",
+                state_changes={"combat_triggered": True},
+                accepted_changes={"hp": {"before": 20, "after": 13}},
+                combat={"result": "victory", "log": ["A takes 7 damage."]},
+                aftermath="The river carries the noise away.",
+                narrator_memory=first_memory,
+            )
+
+            reopened = CampaignStore(path)
+            turn = reopened.recent_turns()[0]
+            duplicate_memory = reopened.prepare_narrator_memory(
+                NarratorMemoryProposals(new_entities=[EntityProposal(
+                    temporary_id="new:false-place", kind="location",
+                    name="False Place",
+                )])
+            )
+            try:
+                reopened.commit_completed_turn(
+                    state_data={"session_turn": 7, "hp": 99},
+                    player_name="A", current_turn=7,
+                    player_input="duplicate", narrative="duplicate",
+                    state_changes={}, accepted_changes={},
+                    narrator_memory=duplicate_memory,
+                )
+            except sqlite3.IntegrityError:
+                duplicate_rejected = True
+            else:
+                duplicate_rejected = False
+
+            with sqlite3.connect(path) as db:
+                turn_count = db.execute("SELECT count(*) FROM turns").fetchone()[0]
+                entities = {
+                    row[0] for row in db.execute("SELECT name FROM entities")
+                }
+            return (
+                duplicate_rejected
+                and turn_count == 1
+                and entities == {"Ash Ford"}
+                and reopened.load_state() == {"session_turn": 7, "hp": 13}
+                and turn.combat["result"] == "victory"
+                and turn.aftermath == "The river carries the noise away."
+                and turn.accepted_changes["hp"]["after"] == 13
+            )
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check(
+        "memory/completed_turn_reloads_and_rejects_duplicate",
+        completed_turn_reloads_and_rejects_duplicate,
+    )
+
+    # Mode is the first structured field, and the payload must match it.
+    def narrator_mode_contract():
+        from pydantic import ValidationError
+        from game.schema import (
+            EntityProposal, LLMResponse, MemoryRequest, NarratorMemoryProposals,
+        )
+
+        first_field = next(iter(LLMResponse.model_fields)) == "mode"
+        normal = LLMResponse(mode="narrate", narrative="Rain taps the gate.")
+        request = LLMResponse(
+            mode="request_memory",
+            context_request=MemoryRequest(queries=["Greyhook bridge fire"]),
+        )
+        rejected = 0
+        invalid = [
+            lambda: MemoryRequest(),
+            lambda: LLMResponse(mode="request_memory"),
+            lambda: LLMResponse(
+                mode="request_memory",
+                narrative="The player should not see this.",
+                context_request=MemoryRequest(queries=["Greyhook"]),
+            ),
+            lambda: LLMResponse(
+                mode="narrate",
+                narrative="Answer.",
+                context_request=MemoryRequest(queries=["Greyhook"]),
+            ),
+            lambda: LLMResponse(
+                mode="request_memory",
+                context_request=MemoryRequest(queries=["Greyhook"]),
+                memory_proposals=NarratorMemoryProposals(new_entities=[
+                    EntityProposal(
+                        temporary_id="new:bad", kind="location", name="Bad"
+                    )
+                ]),
+            ),
+        ]
+        for build in invalid:
+            try:
+                build()
+            except ValidationError:
+                rejected += 1
+        return (
+            first_field
+            and normal.context_request is None
+            and request.narrative == ""
+            and rejected == len(invalid)
+        )
+    check("schema/narrator_mode_matches_payload", narrator_mode_contract)
+
+    # Streaming waits for the leading mode and stays silent for memory requests.
+    def narrator_stream_respects_mode():
+        from types import SimpleNamespace
+        from game.game_logic import _stream_completion
+
+        class _Stream:
+            def __init__(self, events): self.events = events
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def __iter__(self): return iter(self.events)
+            def get_final_completion(self): return "complete"
+
+        class _Completions:
+            def __init__(self, events): self.events = events
+            def stream(self, **kwargs): return _Stream(self.events)
+
+        def run(events):
+            client = SimpleNamespace(
+                chat=SimpleNamespace(completions=_Completions(events))
+            )
+            chunks = []
+            result = _stream_completion(client, {}, chunks.append)
+            return result, chunks
+
+        event = lambda parsed: SimpleNamespace(type="content.delta", parsed=parsed)
+        request_result, request_chunks = run([
+            event({"mode": "request_memory", "narrative": "private"}),
         ])
-        applied = apply_world_tick(st, tick)
-        no_spawn = "nope" not in st.npcs and len(st.npcs) == 1
-        moved = st.npcs["greta"].location == "Highport"
-        capped = len(applied) <= 2 and st.quests[0].stages == []  # 3rd dev dropped by cap
-        return no_spawn and moved and capped
-    check("engine/world_tick_applies_to_existing_only", world_tick)
+        narrative_result, narrative_chunks = run([
+            event({"mode": "narrate", "narrative": "Rain"}),
+            event({"mode": "narrate", "narrative": "Rain falls."}),
+        ])
+        return (
+            request_result == "complete"
+            and request_chunks == []
+            and narrative_result == "complete"
+            and narrative_chunks == ["Rain", " falls."]
+        )
+    check("logic/narrator_stream_waits_for_mode", narrator_stream_respects_mode)
 
     # Player-named NPC matching: full name or a distinctive word, not stray tokens.
     def named():
@@ -964,26 +1956,70 @@ def run_engine_tests() -> bool:
         return hit and miss
     check("engine/named_npc_matching", named)
 
-    # Template key normalization (case, spaces, punctuation).
-    def template_norm():
-        return (load_template("dialogue", "Merchant") is not None
-                and load_template("locations", " tavern ") is not None
-                and load_template("locations", "TAVERN") == load_template("locations", "tavern"))
-    check("engine/template_key_normalization", template_norm)
+    def runtime_paths_are_isolated():
+        from game import driver
+        from game.stats import SessionStats
+        old_root = logs.DATA_DIR
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                paths = []
+                for suffix in ("first", "second"):
+                    root = os.path.join(directory, suffix)
+                    logs.set_data_dir(root)
+                    logs.init_logs()
+                    logs.save_game(_make_state(), [], slot="same-slot")
+                    SessionStats().flush()
+                    paths.append(driver._trace_path("same-slot"))
+                    if (not os.path.isfile(os.path.join(root, "campaigns", "same_slot.sqlite3"))
+                            or not os.path.isfile(os.path.join(root, "diagnostics", "session_stats.json"))
+                            or not os.path.isdir(os.path.join(root, "exports", "characters"))
+                            or logs.load_game("same-slot") is None):
+                        return False
+                return paths[0] != paths[1] and all("diagnostics" in path for path in paths)
+        finally:
+            logs.set_data_dir(old_root)
+    check("logs/runtime_paths_are_isolated", runtime_paths_are_isolated)
 
-    # Full slot-based save/load round-trip preserves the rich state, including
-    # the synopsis and the location graph.
+    def retired_director_state_is_ignored():
+        data = logs._state_to_dict(_make_state())
+        retired = {"threads": [{"procedure_id": "a-heist"}],
+                   "table_history": {"encounter": ["ambush"]},
+                   "seed_streaks": {"encounter": 3},
+                   "turns_since_new_location": 19, "last_flavor_turn": 12}
+        data.update(retired)
+        data["season_offset"] = 2
+        restored, _ = logs.state_from_dict(data)
+        saved = logs._state_to_dict(restored)
+        return (not any(key in saved for key in retired)
+                and not hasattr(restored, "threads")
+                and restored.season_offset == 2)
+    check("logs/retired_director_state_is_ignored", retired_director_state_is_ignored)
+
+    def trace_works_without_director_state():
+        from pathlib import Path
+        from debugging import trace
+        from game.schema import LLMResponse
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "trace.md"
+            trace.start(str(path))
+            try:
+                trace.turn(_make_state(), "wait", "quiet",
+                           LLMResponse(mode="narrate", narrative="Rain falls."))
+            finally:
+                trace.stop()
+            text = path.read_text()
+            return "Rain falls." in text and "director:" not in text and "hp=" in text
+    check("logs/trace_works_without_director_state", trace_works_without_director_state)
+
+    # Full SQLite save/load round-trip preserves authoritative engine state.
     def roundtrip():
         st = _make_state(has_npc=None); st.location = "Harbor"; st.hp = 42; st.max_hp = 110
         st.location_types["Harbor"] = "market"
         st.location_graph = {"Harbor": {"north": "the road"}, "the road": {"south": "Harbor"}}
-        st.synopsis = "You sailed into Harbor and crossed Captain Orin."
         st.npcs["cap"] = NPCRecord(
             id="cap", name="Captain Orin", role="guard", location="Harbor",
             disposition=-2, description="scarred", voice="clipped",
-            temperament="vengeful", facts=["owes you a debt"], last_seen_turn=4)
-        st.world_facts.append(WorldFact(text="the docks burned", location="Harbor", turn=3))
-        st.world_facts.append(WorldFact(text="war is coming", location=None, turn=2))
+            temperament="vengeful", last_seen_turn=4)
         st.quests.append(QuestData(id="q", title="T", description="D", status="active", stages=["s1"]))
         st.effects.append(StatusEffect("damage", 3, 2))
         st.grant_capability("Ice-breaking", "off Ndaki's rig", drains=True)
@@ -1005,31 +2041,27 @@ def run_engine_tests() -> bool:
         return (s2.location == "Harbor" and s2.hp == 42 and s2.max_hp == 110
                 and s2.location_types.get("Harbor") == "market"
                 and s2.location_graph.get("the road", {}).get("south") == "Harbor"
-                and s2.synopsis.startswith("You sailed into Harbor")
                 and "cap" in s2.npcs and s2.npcs["cap"].disposition == -2
                 and s2.npcs["cap"].temperament == "vengeful"
-                and s2.npcs["cap"].facts == ["owes you a debt"]
-                and len(s2.world_facts) == 2 and s2.active_npc == "cap"
+                and s2.active_npc == "cap"
                 and s2.quests[0].stages == ["s1"] and s2.effects[0].rounds_left == 2
                 and len(s2.capabilities) == 2
                 and s2.find_capability("ice-breaking").drains
                 and s2.find_capability("ice-breaking").max_charges == 1
                 and s2.find_capability("reading").max_charges == 0
-                and hc == ["[Turn 1] hi"]
+                and hc == []
                 and any(s["slot"] == "roundtrip" for s in saves))
     check("engine/save_load_roundtrip", roundtrip)
 
-    # Retrieval surfaces the stable id, the roster, world facts, and blueprints.
+    # Retrieval retains people and old save notes, but no authored blueprints.
     def retrieval():
         st = _make_state(has_npc=None); st.location = "the inn"; st.location_types["the inn"] = "tavern"
         st.apply_state_changes(StateChanges(
             npcs=[NPCUpdate(id="greta", name="Greta", role="merchant", location="the inn",
-                            note="owes you a room", present=True)],
-            world_facts_add=[WorldFactItem(text="the roof leaks", location="the inn")]))
+                            present=True)]))
         block = build_retrieval_context(st, "I ask Greta about the room")
         return ("id: greta" in block and "PEOPLE HERE" in block
-                and "the roof leaks" in block and "LOCATION BLUEPRINT" in block
-                and "DIALOGUE BLUEPRINT" in block)
+                and "BLUEPRINT" not in block and "OLDER ENGINE NOTES" not in block)
     check("engine/retrieval_assembles_context", retrieval)
 
     # Movement records a directional edge plus its reverse; retrieval shows it.
@@ -1056,42 +2088,1557 @@ def run_engine_tests() -> bool:
         return first and updated
     check("engine/location_summary_records_and_updates", location_gist)
 
-    # Journal chapters round-trip through save/load.
-    def journal_roundtrip():
-        st = _make_state(has_npc=None)
-        st.journal = [{"turn": 20, "title": "The Smoke", "text": "I followed the smoke north."}]
-        st.last_chronicle_turn = 20
-        orig = logs.SAVES_DIR
+    # One chronological transcript, oldest first, with no hot/warm split.
+    def memory_windows():
+        from game.memory import CampaignStore, format_recent_transcript
         tmpdir = tempfile.mkdtemp()
         try:
-            logs.SAVES_DIR = os.path.join(tmpdir, "saves")
-            logs.save_game(st, ["x"], slot="jr")
-            loaded = logs.load_game("jr")
+            store = CampaignStore(os.path.join(tmpdir, "campaign.sqlite3"))
+            for turn in range(1, 31):
+                store.append_turn(turn, f"action {turn}", f"event {turn}", {})
+            blocks = format_recent_transcript(store.recent_turns())
+            ordered = (len(blocks) == 30 and "Turn 1" in blocks[0]
+                       and "Turn 30" in blocks[-1])
+            numbers = [int(b.split("]")[0].removeprefix("[Turn ")) for b in blocks]
+            return ordered and numbers == sorted(numbers)
         finally:
-            logs.SAVES_DIR = orig
             import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
-        if loaded is None:
-            return False
-        s2, _ = loaded
-        return (s2.journal == st.journal and s2.last_chronicle_turn == 20)
-    check("engine/journal_roundtrip", journal_roundtrip)
+    check("memory/recent_transcript_is_one_chronological_window", memory_windows)
 
-    # The chronicler parses a title + body and tags the turn (no real API).
-    def chronicler_parse():
-        class _Stub:
-            class chat:
-                class completions:
-                    @staticmethod
-                    def create(**kw):
-                        class R:
-                            class _U: prompt_tokens = 10; completion_tokens = 20
-                            usage = _U()
-                            choices = [type("C", (), {"message": type("M", (), {"content": "The Smoke\nI went north after the smoke."})()})()]
-                        return R()
-        from game.game_logic import write_journal_chapter
-        ch = write_journal_chapter(_Stub(), "synopsis", ["[Turn 1] did a thing"], "wry", 20)
-        return ch and ch["turn"] == 20 and ch["title"] == "The Smoke" and "north" in ch["text"]
-    check("engine/chronicler_parses_chapter", chronicler_parse)
+    # ── the context packet: token budget, section order, trimming ────────────
+
+    # The built-in estimator must never UNDER-count, or a budget means nothing.
+    def estimator_is_conservative():
+        from game.packet import estimate_tokens
+        prose = ("The harbour smelled of tar and cold fish, and the gulls "
+                 "argued over something under the pier. " * 40)
+        # Real tokenizers land near one token per four characters of English.
+        optimistic = len(prose) / 4
+        dense = "loc:7e4f0d4fc6674b1b8745eeb5a07c4b90 " * 40
+        return (estimate_tokens("") == 0
+                and estimate_tokens(prose) >= optimistic
+                and estimate_tokens(dense) >= len(dense) / 4
+                and estimate_tokens(prose * 2) > estimate_tokens(prose))
+    check("packet/estimator_never_undercounts", estimator_is_conservative)
+
+    # Section order is the one the architecture fixes: stable rules first (the
+    # system message), then index, transcript, current state, memory, input.
+    def packet_section_order():
+        from game.game_logic import build_prompt_sections
+        from game.packet import build_context_packet, estimate_tokens
+        from game.session import CampaignContext
+        st = _make_state(has_npc=None)
+        context = CampaignContext(
+            index=("STORY EVENTS:\n- event one",),
+            transcript=("[Turn 1]\nPlayer: a\nNarrator: b",),
+            world=("WHERE THEY ARE:\n- the ruined gatehouse",),
+            retrieved="[Summary 3] something older",
+        )
+        packet = build_context_packet(
+            "SYSTEM RULES", build_prompt_sections(
+                st, "I look around", "survey", context=context))
+        names = [s.name for s in packet.sections]
+        body = packet.user_message()
+        placed = [body.index(part) for part in (
+            "STORY EVENTS", "[Turn 1]", "ENGINE STATE:", "RETRIEVED MEMORY:",
+            "PLAYER INPUT:")]
+        return (names == ["index", "transcript", "state", "memory", "input"]
+                and placed == sorted(placed)
+                and packet.system.text == "SYSTEM RULES"
+                # current state sits AFTER the transcript so it cannot break the
+                # reusable prompt prefix every turn
+                and body.index("[Turn 1]") < body.index("ENGINE STATE:"))
+    check("packet/sections_follow_the_target_order", packet_section_order)
+
+    # An over-long transcript loses its OLDEST turns, never its newest, and never
+    # the engine state or the player's own words.
+    def packet_trims_oldest_turns():
+        from game.game_logic import build_prompt_sections
+        from game.packet import build_context_packet
+        from game.session import CampaignContext
+        st = _make_state(has_npc=None)
+        turns = tuple(
+            f"[Turn {i}]\nPlayer: input {i}\nNarrator: " + ("long narration " * 400)
+            for i in range(1, 41)
+        )
+        context = CampaignContext(transcript=turns)
+        packet = build_context_packet(
+            "SYSTEM RULES", build_prompt_sections(
+                st, "I wait", "rest", context=context))
+        transcript = packet.section("transcript")
+        body = packet.user_message()
+        return (transcript.dropped > 0
+                and "[Turn 40]" in transcript.text
+                and "[Turn 1]\n" not in transcript.text
+                and "ENGINE STATE:" in body and "PLAYER INPUT:" in body)
+    check("packet/transcript_trims_oldest_first", packet_trims_oldest_turns)
+
+    # No fixed record count can overflow the packet: every section oversized at
+    # once still lands inside the ceiling, with the headroom intact.
+    def packet_ceiling_holds():
+        from game.game_logic import build_prompt_sections
+        from game.packet import (
+            build_context_packet, estimate_tokens, INPUT_CEILING, SAFETY_HEADROOM,
+        )
+        from game.schema import LLMResponse
+        from game.session import CampaignContext
+        st = _make_state(has_npc=None)
+        filler = "wordy filler text " * 3000
+        context = CampaignContext(
+            index=(filler, filler),
+            transcript=tuple(f"[Turn {i}] {filler}" for i in range(1, 60)),
+            world=(filler, filler, filler),
+            retrieved=filler,
+        )
+        packet = build_context_packet(
+            "SYSTEM RULES " * 500, build_prompt_sections(
+                st, "I look around " + filler, "survey", context=context),
+            system_overhead=json.dumps(LLMResponse.model_json_schema()),
+        )
+        sections = {s.name: s for s in packet.sections}
+        return (packet.fits
+                and packet.total_tokens <= INPUT_CEILING - SAFETY_HEADROOM
+                and all(s.tokens <= s.budget for s in packet.sections)
+                and packet.system.tokens > estimate_tokens(packet.system.text)
+                and "ENGINE STATE:" in sections["state"].text
+                and "PLAYER INPUT:" in sections["input"].text)
+    check("packet/ceiling_bounds_every_section", packet_ceiling_holds)
+
+    def packet_tiny_section_budget_stays_hard():
+        from game.packet import SectionSpec, build_context_packet
+        packet = build_context_packet("", [SectionSpec(
+            name="memory", budget=2, blocks=("dense-value:" * 100,),
+        )])
+        section = packet.section("memory")
+        return section.tokens <= 2 and packet.fits
+    check("packet/tiny_section_budget_stays_hard", packet_tiny_section_budget_stays_hard)
+
+    # Beat guidance is the first thing sacrificed for an enormous player input;
+    # the input itself and the closing voice note are pinned.
+    def packet_pins_player_input():
+        from game.game_logic import build_prompt_sections
+        from game.packet import build_context_packet
+        from game.session import CampaignContext
+        st = _make_state(has_npc=None)
+        huge = "I explain my plan at length. " * 400
+        packet = build_context_packet(
+            "SYSTEM RULES", build_prompt_sections(
+                st, huge, "plan", context=CampaignContext(),
+                note_block="BEAT GUIDANCE (plan):\nkeep it tight"))
+        section = packet.section("input")
+        return ("PLAYER INPUT:" in section.text
+                and "saved campaign setting and tone" in section.text
+                and "BEAT GUIDANCE" not in section.text
+                and section.dropped >= 1)
+    check("packet/player_input_outranks_beat_guidance", packet_pins_player_input)
+
+    # The packet reports what each section cost, so the allowances can be tuned
+    # against the provider's own count later.
+    def packet_reports_section_sizes():
+        from game.game_logic import build_prompt_sections
+        from game.packet import build_context_packet, estimate_tokens
+        from game.session import CampaignContext
+        st = _make_state(has_npc=None)
+        packet = build_context_packet(
+            "SYSTEM RULES", build_prompt_sections(
+                st, "I look around", "survey", context=CampaignContext()))
+        report = packet.report()
+        return (set(report) >= {"system", "index", "transcript", "state",
+                                "memory", "input", "total"}
+                and report["total"] == sum(
+                    v for k, v in report.items()
+                    if k not in ("total", "dropped_blocks"))
+                and all(
+                    section.tokens == estimate_tokens(section.render())
+                    for section in packet.sections
+                ))
+    check("packet/report_records_every_section", packet_reports_section_sizes)
+
+    # Procedures, random tables, pacing notes, and the manifest call are out of
+    # the new packet builder and out of the live turn path.
+    def packet_excludes_retired_guidance():
+        import inspect
+        import game.driver as driver_mod
+        from game.game_logic import build_prompt_sections
+        from game.packet import build_context_packet
+        from game.session import CampaignContext
+        st = _make_state(has_npc=None)
+        body = build_context_packet(
+            "SYSTEM RULES", build_prompt_sections(
+                st, "I ask her to teach me the tides", "dialogue",
+                context=CampaignContext())).user_message()
+        turn_loop = inspect.getsource(driver_mod.game_thread)
+        return (not any(mark in body for mark in
+                        ("TABLE SEED", "PACING NOTE", "CURRENT STEP", "OPEN THREADS", "BLUEPRINT"))
+                and not hasattr(st, "threads")
+                and "run_manifest" not in turn_loop
+                and "build_turn_plan" not in turn_loop
+                and "load_procedures" not in turn_loop)
+    check("packet/retired_guidance_stays_out_of_the_turn_path",
+          packet_excludes_retired_guidance)
+
+    # The local world packet is reached by stable ID from the current location:
+    # its parent chain, what stands there, its facts (hidden ones marked), and
+    # the hooks anchored to it.
+    def local_world_reads_typed_records():
+        from game.memory import CampaignStore
+        from game.packet import format_local_world
+        from game.schema import (
+            EntityProposal, FactProposal, HookProposal, NarratorMemoryProposals,
+            RelationProposal,
+        )
+        tmpdir = tempfile.mkdtemp()
+        try:
+            store = CampaignStore(os.path.join(tmpdir, "campaign.sqlite3"))
+            store.commit_completed_turn(
+                state_data={}, player_name="A", current_turn=1,
+                player_input="I step into the cave.",
+                narrative="A cold hollow under the headland.",
+                state_changes={}, accepted_changes={},
+                narrator_memory=store.prepare_narrator_memory(
+                    NarratorMemoryProposals(
+                        new_entities=[
+                            EntityProposal(temporary_id="new:headland",
+                                           kind="location", name="The Headland"),
+                            EntityProposal(temporary_id="new:cave", kind="location",
+                                           name="Blackstone Cave",
+                                           aliases=["the cave"],
+                                           parent_ref="new:headland"),
+                            EntityProposal(temporary_id="new:bear", kind="creature",
+                                           name="the old bear"),
+                            EntityProposal(temporary_id="new:reeve", kind="person",
+                                           name="Reeve Caro"),
+                        ],
+                        facts=[
+                            FactProposal(subject_ref="new:cave",
+                                         text="Water drips somewhere deeper in.",
+                                         visibility="known"),
+                            FactProposal(subject_ref="new:bear",
+                                         text="It has been denning here all winter.",
+                                         visibility="hidden"),
+                        ],
+                        hooks=[HookProposal(action="open", title="Whatever growls",
+                                            anchor_ref="new:cave", priority=5)],
+                        relations=[
+                            RelationProposal(action="establish",
+                                             subject_ref="new:cave",
+                                             relation="opens onto",
+                                             object_ref="new:headland"),
+                            RelationProposal(action="establish",
+                                             subject_ref="new:bear",
+                                             relation="present at",
+                                             object_ref="new:cave"),
+                            RelationProposal(action="establish",
+                                             subject_ref="new:reeve",
+                                             relation="rules",
+                                             object_ref="new:cave"),
+                        ],
+                    )
+                ),
+            )
+            world = store.local_world("the cave")   # found by alias, not by name
+            blocks = "\n\n".join(format_local_world(world))
+            return (world.location is not None
+                    and world.location.name == "Blackstone Cave"
+                    and [a.name for a in world.ancestors] == ["The Headland"]
+                    and [e.name for e in world.present] == ["the old bear"]
+                    and len(world.connections) == 1
+                    and len(world.facts) == 2 and len(world.hooks) == 1
+                    and "Blackstone Cave" in blocks
+                    and "within The Headland" in blocks
+                    and "HIDDEN" in blocks
+                    and "Whatever growls" in blocks)
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/local_world_packet_follows_stable_ids",
+          local_world_reads_typed_records)
+
+    # Engine state that predates typed memory still gets stable IDs before the next
+    # narrator call, so the model never has to invent an identity for a known object.
+    def session_bootstraps_engine_state_identities():
+        from game.memory import CampaignStore
+        from game.session import GameSession
+        tmpdir = tempfile.mkdtemp()
+        session = None
+        try:
+            store = CampaignStore(os.path.join(tmpdir, "campaign.sqlite3"))
+            state = _make_state(location="Ash Vault", has_npc="Mara Venn")
+            state.visited_locations.append("Drowned Chapel")
+            state.location_graph = {"Ash Vault": {"down": "Drowned Chapel"}}
+            session = GameSession(state, store, None, "test", lambda current: {})
+            context = session.context("I inspect the Ash Vault with Mara.")
+            text = "\n".join(context.world)
+            location_id = store.resolve_alias("Ash Vault", kind="location")
+            mara_id = store.resolve_alias("Mara Venn", kind="person")
+            sword_id = store.resolve_alias("worn shortsword", kind="item")
+            return (
+                location_id is not None and location_id in text
+                and mara_id is not None and mara_id in text
+                and sword_id is not None and sword_id in text
+                and "Drowned Chapel" in text
+            )
+        finally:
+            if session is not None:
+                session.close()
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/session_bootstraps_engine_state_identities",
+          session_bootstraps_engine_state_identities)
+
+    # Identity is exact: an unknown name and an ambiguous one both resolve to
+    # nothing rather than to a guess.
+    def alias_resolution_is_exact():
+        from game.memory import CampaignStore
+        from game.schema import EntityProposal, NarratorMemoryProposals
+        tmpdir = tempfile.mkdtemp()
+        try:
+            store = CampaignStore(os.path.join(tmpdir, "campaign.sqlite3"))
+            store.commit_completed_turn(
+                state_data={}, player_name="A", current_turn=1,
+                player_input="I look.", narrative="Two doors.",
+                state_changes={}, accepted_changes={},
+                narrator_memory=store.prepare_narrator_memory(
+                    NarratorMemoryProposals(new_entities=[
+                        EntityProposal(temporary_id="new:north", kind="location",
+                                       name="North Gate", aliases=["the gate"]),
+                        EntityProposal(temporary_id="new:mara", kind="person",
+                                       name="Mara"),
+                    ])
+                ),
+            )
+            gate = store.resolve_alias("  the GATE ")
+            return (gate is not None and gate.startswith("loc:")
+                    and store.resolve_alias("North Gate") == gate
+                    and store.resolve_alias("Mara", kind="location") is None
+                    and store.resolve_alias("the south gate") is None
+                    and store.local_world("the south gate").empty)
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/alias_resolution_is_exact", alias_resolution_is_exact)
+
+    # Automatic recall follows an exact entity mention and stored links. A partial
+    # name does not pull records into the prompt.
+    def automatic_recall_uses_exact_identity():
+        from game.memory import CampaignStore
+        from game.schema import (
+            EntityProposal, FactProposal, NarratorMemoryProposals, RelationProposal,
+        )
+        tmpdir = tempfile.mkdtemp()
+        try:
+            store = CampaignStore(os.path.join(tmpdir, "campaign.sqlite3"))
+            store.commit_completed_turn(
+                state_data={}, player_name="A", current_turn=1,
+                player_input="I enter.", narrative="Mara waits at the North Gate.",
+                state_changes={}, accepted_changes={},
+                narrator_memory=store.prepare_narrator_memory(
+                    NarratorMemoryProposals(
+                        new_entities=[
+                            EntityProposal(temporary_id="new:mara", kind="person",
+                                           name="Mara Venn", aliases=["Mara"]),
+                            EntityProposal(temporary_id="new:gate", kind="location",
+                                           name="North Gate"),
+                        ],
+                        facts=[FactProposal(
+                            subject_ref="new:mara",
+                            text="She carries the watch captain's brass key.",
+                            visibility="hidden",
+                        )],
+                        relations=[RelationProposal(
+                            action="establish", subject_ref="new:mara",
+                            relation="present at", object_ref="new:gate",
+                        )],
+                    )
+                ),
+            )
+            exact = store.automatic_recall("I ask Mara about the gate.")
+            partial = store.automatic_recall("I ask Mar about the gatehouse.")
+            return ("Mara Venn" in exact and "brass key" in exact
+                    and "present at North Gate" in exact and partial == "")
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/automatic_recall_follows_exact_entity_links",
+          automatic_recall_uses_exact_identity)
+
+    # Facts, events, arcs, and source turns use SQLite's built-in word search and
+    # new rows enter those indexes through database triggers.
+    def durable_records_have_word_search():
+        from game.identity import new_stable_id
+        from game.memory import CampaignStore, _utc_now
+        from game.schema import EntityProposal, FactProposal, NarratorMemoryProposals
+        tmpdir = tempfile.mkdtemp()
+        try:
+            store = CampaignStore(os.path.join(tmpdir, "campaign.sqlite3"))
+            turn_id = store.commit_completed_turn(
+                state_data={}, player_name="A", current_turn=1,
+                player_input="I enter the cave.",
+                narrative="A cold hollow opens beneath Blackstone.",
+                state_changes={}, accepted_changes={},
+                narrator_memory=store.prepare_narrator_memory(
+                    NarratorMemoryProposals(
+                        new_entities=[EntityProposal(
+                            temporary_id="new:bear", kind="creature", name="Old Bear"
+                        )],
+                        facts=[FactProposal(
+                            subject_ref="new:bear",
+                            text="The bear has been denning here all winter.",
+                            visibility="hidden",
+                        )],
+                    )
+                ),
+            )
+            bear_id = store.resolve_alias("Old Bear")
+            event_id = new_stable_id("event")
+            arc_id = new_stable_id("arc")
+            now = _utc_now()
+            with store._write_lock, store._connect() as db:
+                db.execute(
+                    "INSERT INTO events "
+                    "(id, title, summary, first_turn_id, last_turn_id, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (event_id, "Retreat from Blackstone",
+                     "The bear drove the party from the eastern cave.",
+                     turn_id, turn_id, now),
+                )
+                db.execute(
+                    "INSERT INTO event_entities(event_id, entity_id, role) "
+                    "VALUES (?, ?, 'opponent')", (event_id, bear_id),
+                )
+                db.execute(
+                    "INSERT INTO arcs "
+                    "(id, title, summary, status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, 'open', ?, ?)",
+                    (arc_id, "Blackstone Expedition", "The unfinished cave expedition.",
+                     now, now),
+                )
+                db.execute(
+                    "INSERT INTO arc_events(arc_id, event_id, position) VALUES (?, ?, 0)",
+                    (arc_id, event_id),
+                )
+            # Reopening must not duplicate the backfilled search rows.
+            store = CampaignStore(store.path)
+            searches = {
+                "fact": store.word_search(["winter denning"]),
+                "event": store.word_search(["eastern cave"]),
+                "arc": store.word_search(["blackstone expedition"]),
+                "turn": store.word_search(["cold hollow"]),
+            }
+            return all(sum(hit.kind == kind for hit in hits) == 1
+                       for kind, hits in searches.items())
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/durable_records_use_builtin_word_search",
+          durable_records_have_word_search)
+
+    # One request can retrieve exact entity, event, arc, and source-turn records.
+    # Unknown stable IDs are reported instead of guessed.
+    def structured_memory_request_reads_typed_records():
+        from game.identity import new_stable_id
+        from game.memory import CampaignStore, _utc_now
+        from game.schema import (
+            EntityProposal, FactProposal, MemoryRequest, NarratorMemoryProposals,
+        )
+        tmpdir = tempfile.mkdtemp()
+        try:
+            store = CampaignStore(os.path.join(tmpdir, "campaign.sqlite3"))
+            turn_id = store.commit_completed_turn(
+                state_data={}, player_name="A", current_turn=1,
+                player_input="I retreat from the cave.",
+                narrative="Mara bars the door behind the party.",
+                state_changes={}, accepted_changes={},
+                narrator_memory=store.prepare_narrator_memory(
+                    NarratorMemoryProposals(
+                        new_entities=[EntityProposal(
+                            temporary_id="new:mara", kind="person", name="Mara Venn"
+                        )],
+                        facts=[FactProposal(
+                            subject_ref="new:mara",
+                            text="She kept the eastern tunnel key.", visibility="known",
+                        )],
+                    )
+                ),
+            )
+            mara_id = store.resolve_alias("Mara Venn")
+            event_id = new_stable_id("event")
+            arc_id = new_stable_id("arc")
+            now = _utc_now()
+            with store._write_lock, store._connect() as db:
+                db.execute(
+                    "INSERT INTO events "
+                    "(id, title, summary, first_turn_id, last_turn_id, created_at) "
+                    "VALUES (?, 'The cave retreat', 'Mara sealed the eastern tunnel.', "
+                    "?, ?, ?)", (event_id, turn_id, turn_id, now),
+                )
+                db.execute(
+                    "INSERT INTO event_sources(event_id, turn_id, evidence) "
+                    "VALUES (?, ?, 'bars the door')", (event_id, turn_id),
+                )
+                db.execute(
+                    "INSERT INTO event_entities(event_id, entity_id, role) "
+                    "VALUES (?, ?, 'witness')", (event_id, mara_id),
+                )
+                db.execute(
+                    "INSERT INTO arcs "
+                    "(id, title, summary, status, created_at, updated_at) "
+                    "VALUES (?, 'Blackstone Expedition', 'The cave remains unfinished.', "
+                    "'open', ?, ?)", (arc_id, now, now),
+                )
+                db.execute(
+                    "INSERT INTO arc_events(arc_id, event_id, position) VALUES (?, ?, 0)",
+                    (arc_id, event_id),
+                )
+            result = store.retrieve_request(MemoryRequest(
+                entity_ids=[mara_id], event_ids=[event_id], arc_ids=[arc_id],
+                source_turn_ids=[turn_id], include_source_excerpts=True,
+                reason="The player returned to Blackstone.",
+            ))
+            missing_id = new_stable_id("event")
+            missing = store.retrieve_request(MemoryRequest(event_ids=[missing_id]))
+            return (
+                "eastern tunnel key" in result.text
+                and "The cave retreat" in result.text
+                and "Blackstone Expedition" in result.text
+                and "[Turn 1]" in result.text
+                and not result.missing_targets
+                and f"event:{missing_id}" in missing.missing_targets
+                and missing.found_records == 0
+            )
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/structured_request_reads_exact_typed_records",
+          structured_memory_request_reads_typed_records)
+
+    # The second packet protects requested memory, drops lower-priority material
+    # first, and still obeys the same hard ceiling.
+    def requested_memory_is_bounded_and_prioritized():
+        from game.game_logic import build_prompt_sections
+        from game.packet import (
+            REQUEST_RECLAIM_ORDER, build_context_packet, INPUT_CEILING,
+            SAFETY_HEADROOM,
+        )
+        from game.session import CampaignContext
+        st = _make_state(has_npc=None)
+        context = CampaignContext(
+            index=("index " * 12000,),
+            transcript=tuple(f"[Turn {i}] " + "history " * 900 for i in range(30)),
+            world=("world " * 8000,),
+            retrieved="requested canon " * 12000,
+        )
+        packet = build_context_packet(
+            "system rules " * 7000,
+            build_prompt_sections(
+                st, "I ask what happened.", "dialogue", context=context,
+                allow_context_request=False, prioritize_retrieved=True,
+            ),
+            reclaim_order=REQUEST_RECLAIM_ORDER,
+        )
+        memory = packet.section("memory")
+        index = packet.section("index")
+        transcript = packet.section("transcript")
+        return (
+            packet.total_tokens <= INPUT_CEILING - SAFETY_HEADROOM
+            and memory.tokens > 0 and memory.truncated
+            and (index.tokens == 0 or transcript.dropped > 0)
+        )
+    check("packet/requested_memory_replaces_lower_priority_context",
+          requested_memory_is_bounded_and_prioritized)
+
+    # Retrieval diagnostics record empty, ambiguous, and oversized requests without
+    # exposing any of those bookkeeping labels to the player.
+    def retrieval_diagnostics_capture_failures():
+        from game.identity import new_stable_id
+        from game.memory import CampaignStore, _utc_now
+        from game.packet import MEMORY_BUDGET
+        from game.schema import MemoryRequest
+        from game.session import GameSession
+        from game.stats import SessionStats
+        tmpdir = tempfile.mkdtemp()
+        session = None
+        try:
+            store = CampaignStore(os.path.join(tmpdir, "campaign.sqlite3"))
+            turn_id = store.append_turn(
+                1, "I remember Blackstone.", "The Blackstone warning bell rang.", {}
+            )
+            now = _utc_now()
+            arc_id = new_stable_id("arc")
+            event_id = new_stable_id("event")
+            with store._write_lock, store._connect() as db:
+                db.execute(
+                    "INSERT INTO events "
+                    "(id, title, summary, first_turn_id, last_turn_id, created_at) "
+                    "VALUES (?, 'Blackstone alarm', 'The warning bell rang.', ?, ?, ?)",
+                    (event_id, turn_id, turn_id, now),
+                )
+                db.execute(
+                    "INSERT INTO arcs "
+                    "(id, title, summary, status, created_at, updated_at) "
+                    "VALUES (?, 'Blackstone alarm', ?, 'open', ?, ?)",
+                    (arc_id, "warning " * (MEMORY_BUDGET * 5), now, now),
+                )
+            stats = SessionStats()
+            state = _make_state(has_npc=None)
+            session = GameSession(
+                state, store, None, "test", lambda current: {}, session_stats=stats
+            )
+            session.retrieve(MemoryRequest(event_ids=[new_stable_id("event")]))
+            session.retrieve(MemoryRequest(queries=["Blackstone alarm"]))
+            session.retrieve(MemoryRequest(arc_ids=[arc_id]))
+            return (
+                len(stats.retrievals) == 3
+                and stats.retrievals[0].empty
+                and stats.retrievals[0].missing_targets
+                and stats.retrievals[1].ambiguous_queries == ["Blackstone alarm"]
+                and stats.retrievals[2].oversized
+            )
+        finally:
+            if session is not None:
+                session.close()
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/retrieval_diagnostics_record_edge_cases",
+          retrieval_diagnostics_capture_failures)
+
+    # Typed story memory must cover every source. Linked IDs must come from the exact
+    # candidate. Python attaches exact excerpts from cited source turns.
+    def story_memory_validation():
+        from game.memory import (
+            CampaignStore, CompactionProposal, StoryEventDraft, StoryMemoryOutput,
+            WorkerEventEntityLink, WorkerHookDraft, WorkerSourceLink,
+            mandatory_state_keys,
+        )
+        tmpdir = tempfile.mkdtemp()
+        try:
+            def make_store(name):
+                store = CampaignStore(os.path.join(tmpdir, name))
+                for turn in range(1, 32):
+                    changes = {"location": "North Gate"} if turn == 1 else {}
+                    store.append_turn(
+                        turn, f"action {turn}", f"event {turn}", changes
+                    )
+                job_id = store.queue_compaction_job()
+                candidate = store.claim_compaction_job()
+                keys = [
+                    key for item in candidate.turns
+                    for key in mandatory_state_keys(item)
+                ]
+                return store, job_id, candidate, keys
+
+            missing_store, missing_job, candidate, keys = make_store("missing.sqlite3")
+            pending = missing_store.recent_turns()
+            incomplete = StoryMemoryOutput(events=[StoryEventDraft(
+                temporary_id="new:event-bad", title="Bad", summary="Missing one turn",
+                sources=[WorkerSourceLink(turn_id=turn.id)
+                         for turn in candidate.turns[:-1]],
+                covered_state_keys=keys,
+            )])
+            missing_rejected = not missing_store.apply_job_compaction(
+                CompactionProposal(candidate, incomplete)
+            )
+
+            evidence_store, _, candidate, keys = make_store("evidence.sqlite3")
+            repaired_output = StoryMemoryOutput(events=[StoryEventDraft(
+                temporary_id="new:event-repaired", title="North Gate",
+                summary="The journey began at the North Gate.",
+                sources=[WorkerSourceLink(
+                    turn_id=turn.id, evidence="not in the source"
+                ) for turn in candidate.turns],
+                covered_state_keys=keys,
+            )])
+            evidence_accepted = evidence_store.apply_job_compaction(
+                CompactionProposal(candidate, repaired_output)
+            )
+            with evidence_store._connect() as db:
+                stored_evidence = db.execute(
+                    "SELECT evidence FROM event_sources ORDER BY turn_id"
+                ).fetchall()
+
+            link_store, _, candidate, keys = make_store("link.sqlite3")
+            bad_link = StoryMemoryOutput(events=[StoryEventDraft(
+                temporary_id="new:event-bad-link", title="North Gate",
+                summary="The journey began at the North Gate.",
+                sources=[WorkerSourceLink(turn_id=turn.id)
+                         for turn in candidate.turns],
+                entities=[WorkerEventEntityLink(
+                    entity_id="loc:" + "0" * 32, role="location"
+                )],
+                covered_state_keys=keys,
+            )])
+            id_rejected = not link_store.apply_job_compaction(
+                CompactionProposal(candidate, bad_link)
+            )
+
+            arc_store, _, candidate, keys = make_store("arc.sqlite3")
+            bad_arc = StoryMemoryOutput(events=[StoryEventDraft(
+                temporary_id="new:event-bad-arc", title="North Gate",
+                summary="The journey began at the North Gate.",
+                sources=[WorkerSourceLink(turn_id=turn.id)
+                         for turn in candidate.turns],
+                covered_state_keys=keys,
+                arc_ref="arc:" + "0" * 32,
+            )])
+            arc_rejected = not arc_store.apply_job_compaction(
+                CompactionProposal(candidate, bad_arc)
+            )
+
+            hook_store, _, candidate, keys = make_store("hook.sqlite3")
+            empty_hook_evidence = StoryMemoryOutput(
+                events=[StoryEventDraft(
+                    temporary_id="new:event-hook", title="North Gate",
+                    summary="The journey began at the North Gate.",
+                    sources=[WorkerSourceLink(turn_id=turn.id)
+                             for turn in candidate.turns],
+                    covered_state_keys=keys,
+                )],
+                hooks=[WorkerHookDraft(
+                    action="open", title="Unfinished gate matter",
+                    source=WorkerSourceLink(turn_id=candidate.turns[0].id),
+                )],
+            )
+            empty_evidence_accepted = hook_store.apply_job_compaction(
+                CompactionProposal(candidate, empty_hook_evidence)
+            )
+            job = missing_store.background_job(missing_job)
+            return (
+                len(pending) == 31 and pending[0].turn_number == 1
+                and missing_rejected and evidence_accepted
+                and all(row[0] != "not in the source" for row in stored_evidence)
+                and id_rejected
+                and arc_rejected
+                and empty_evidence_accepted
+                and job["status"] == "failed"
+                and "missing turn IDs" in job["error"]
+                and len(missing_store.recent_turns()) == 31
+                and len(evidence_store.recent_turns()) == 16
+            )
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/story_memory_requires_sources_evidence_and_ids",
+          story_memory_validation)
+
+    # Three invalid model proposals fall back to source excerpts. The batch leaves
+    # the live transcript without losing any immutable source turn.
+    def story_memory_validation_failure_has_fallback():
+        from game.memory import (
+            CampaignStore, CompactionProposal, StoryEventDraft, StoryMemoryOutput,
+            WorkerSourceLink,
+        )
+        tmpdir = tempfile.mkdtemp()
+        try:
+            store = CampaignStore(os.path.join(tmpdir, "campaign.sqlite3"))
+            for turn in range(1, 32):
+                store.append_turn(turn, "wait", f"event {turn}", {})
+            results = []
+            job_id = None
+            for attempt in range(3):
+                job_id = store.queue_compaction_job()
+                candidate = store.claim_compaction_job()
+                incomplete = StoryMemoryOutput(events=[StoryEventDraft(
+                    temporary_id=f"new:event-incomplete-{attempt}",
+                    title="Incomplete", summary="One source is missing.",
+                    sources=[WorkerSourceLink(turn_id=turn.id)
+                             for turn in candidate.turns[:-1]],
+                )])
+                results.append(store.apply_job_compaction(
+                    CompactionProposal(candidate, incomplete)
+                ))
+            job = store.background_job(job_id)
+            attempts = store.background_job_attempts(job_id)
+            with store._connect() as db:
+                sources = db.execute(
+                    "SELECT count(*) FROM event_sources"
+                ).fetchone()[0]
+                turns = db.execute("SELECT count(*) FROM turns").fetchone()[0]
+            return (
+                results == [False, False, True]
+                and job["status"] == "accepted" and job["attempts"] == 3
+                and store.background_job_used_fallback(job_id)
+                and [row["outcome"] for row in attempts]
+                    == ["validation_rejected", "validation_rejected", "fallback"]
+                and all(row["output_json"] for row in attempts)
+                and sources == 15 and turns == 31
+                and len(store.recent_turns()) == 16
+            )
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/story_memory_validation_failure_has_fallback",
+          story_memory_validation_failure_has_fallback)
+
+    # A persisted job is unique for its source range. Its sources remain recent until
+    # acceptance. One transaction writes typed records, and replay cannot duplicate them.
+    def durable_compaction_job_is_idempotent():
+        from game.memory import (
+            CampaignStore, CompactionProposal, StoryEventDraft, StoryMemoryOutput,
+            WorkerArcDraft, WorkerEventEntityLink, WorkerFactDraft, WorkerHookDraft,
+            WorkerSourceLink, mandatory_state_keys,
+        )
+        from game.schema import (
+            EntityProposal, HookProposal, NarratorMemoryProposals,
+        )
+        tmpdir = tempfile.mkdtemp()
+        try:
+            store = CampaignStore(os.path.join(tmpdir, "campaign.sqlite3"))
+            prepared = store.prepare_narrator_memory(NarratorMemoryProposals(
+                new_entities=[EntityProposal(
+                    temporary_id="new:old-bridge", kind="location", name="Old Bridge"
+                )],
+                hooks=[HookProposal(
+                    action="open", title="Repair the bridge",
+                    anchor_ref="new:old-bridge",
+                )],
+            ))
+            store.commit_completed_turn(
+                state_data={"session_turn": 1}, player_name="A", current_turn=1,
+                player_input="I inspect the bridge.",
+                narrative="Mara warns that the bridge is cracked.",
+                state_changes={"location": "Old Bridge"}, accepted_changes={},
+                narrator_memory=prepared,
+            )
+            for turn in range(2, 32):
+                store.append_turn(turn, f"action {turn}", f"event {turn}", {})
+            first_job = store.queue_compaction_job()
+            same_job = store.queue_compaction_job()
+            visible_while_queued = len(store.recent_turns()) == 31
+            candidate = store.claim_compaction_job()
+            running = store.background_job(first_job)
+            bridge_id = next(
+                entity.id for entity in candidate.entities if entity.name == "Old Bridge"
+            )
+            hook_id = next(
+                hook.id for hook in candidate.hooks if hook.title == "Repair the bridge"
+            )
+            keys = [
+                key for turn in candidate.turns for key in mandatory_state_keys(turn)
+            ]
+            output = StoryMemoryOutput(
+                events=[StoryEventDraft(
+                    temporary_id="new:event-cracked-bridge",
+                    title="The cracked bridge",
+                    summary="Mara warned that the Old Bridge was cracked.",
+                    sources=[WorkerSourceLink(
+                        turn_id=turn.id,
+                        evidence=(
+                            "Mara warns that the bridge is cracked."
+                            if turn.turn_number == 1
+                            else f"Narrator: event {turn.turn_number}"
+                        ),
+                    ) for turn in candidate.turns],
+                    entities=[WorkerEventEntityLink(
+                        entity_id=bridge_id, role="location"
+                    )],
+                    covered_state_keys=keys,
+                    arc_ref="new:arc-old-bridge",
+                )],
+                facts=[WorkerFactDraft(
+                    subject_id=bridge_id, text="The bridge is cracked.",
+                    visibility="known", source=WorkerSourceLink(
+                        turn_id=candidate.turns[0].id,
+                        evidence="Mara warns that the bridge is cracked.",
+                    ),
+                )],
+                hooks=[WorkerHookDraft(
+                    action="reinforce", hook_id=hook_id,
+                    summary="Mara confirmed that the bridge needs repair.",
+                    anchor_entity_id=bridge_id, priority=60,
+                    source=WorkerSourceLink(
+                        turn_id=candidate.turns[0].id,
+                        evidence="Mara warns that the bridge is cracked.",
+                    ),
+                )],
+                new_arcs=[WorkerArcDraft(
+                    temporary_id="new:arc-old-bridge",
+                    title="The Old Bridge",
+                    summary="The cracked Old Bridge needs repair.",
+                )],
+            )
+            proposal = CompactionProposal(
+                candidate, output
+            )
+            accepted = store.apply_job_compaction(proposal)
+            replayed = store.apply_job_compaction(proposal)
+            job = store.background_job(first_job)
+            with store._connect() as db:
+                job_count = db.execute(
+                    "SELECT count(*) FROM background_jobs"
+                ).fetchone()[0]
+                event_count = db.execute("SELECT count(*) FROM events").fetchone()[0]
+                source_count = db.execute(
+                    "SELECT count(*) FROM event_sources"
+                ).fetchone()[0]
+                entity_link_count = db.execute(
+                    "SELECT count(*) FROM event_entities"
+                ).fetchone()[0]
+                fact = db.execute(
+                    "SELECT origin, evidence FROM facts WHERE origin = 'worker'"
+                ).fetchone()
+                hook = db.execute(
+                    "SELECT summary, priority FROM hooks WHERE id = ?", (hook_id,)
+                ).fetchone()
+                arc = db.execute(
+                    "SELECT id, title, summary FROM arcs"
+                ).fetchone()
+                arc_link = db.execute(
+                    "SELECT arc_id, position FROM arc_events"
+                ).fetchone()
+            sources = store.turns_by_id(list(candidate.turn_ids))
+            index = "\n".join(store.campaign_index())
+            result = _json.loads(job["result_json"])
+            return (
+                first_job == same_job and job_count == 1
+                and visible_while_queued
+                and running["status"] == "running" and running["attempts"] == 1
+                and accepted and replayed and job["status"] == "accepted"
+                and result["proposal_version"] == 3
+                and len(result["event_ids"]) == 1
+                and event_count == 1 and source_count == 15
+                and entity_link_count == 1
+                and fact["origin"] == "worker"
+                and fact["evidence"] == "Mara warns that the bridge is cracked."
+                and hook["summary"] == "Mara confirmed that the bridge needs repair."
+                and hook["priority"] == 60
+                and arc["title"] == "The Old Bridge"
+                and arc["summary"] == "The cracked Old Bridge needs repair."
+                and arc_link["arc_id"] == arc["id"] and arc_link["position"] == 0
+                and len(sources) == 15 and len(store.recent_turns()) == 16
+                and "The cracked bridge" in index and "The Old Bridge" in index
+                and "Mara warned that the Old Bridge was cracked." in index
+                and first_job not in index
+            )
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/durable_compaction_job_is_idempotent",
+          durable_compaction_job_is_idempotent)
+
+    # The worker may restate a fact the narrator already stored from the same turn.
+    # A close rewording must not create a second canonical record.
+    def worker_fact_copy_is_deduplicated():
+        from game.memory import (
+            CampaignStore, CompactionProposal, StoryEventDraft, StoryMemoryOutput,
+            WorkerFactDraft, WorkerSourceLink,
+        )
+        from game.schema import EntityProposal, FactProposal, NarratorMemoryProposals
+        tmpdir = tempfile.mkdtemp()
+        try:
+            store = CampaignStore(os.path.join(tmpdir, "campaign.sqlite3"))
+            prepared = store.prepare_narrator_memory(NarratorMemoryProposals(
+                new_entities=[EntityProposal(
+                    temporary_id="new:seal", kind="item", name="Crescent Seal"
+                )],
+                facts=[FactProposal(
+                    subject_ref="new:seal",
+                    text=("A brittle flake of old red wax stamped with a broken "
+                          "crescent lies beneath the eastern door latch."),
+                    visibility="known",
+                )],
+            ))
+            store.commit_completed_turn(
+                state_data={"session_turn": 1}, player_name="A", current_turn=1,
+                player_input="inspect", narrative=(
+                    "A brittle flake of old red wax stamped with a broken crescent "
+                    "was found beneath the eastern door latch."
+                ),
+                state_changes={}, accepted_changes={}, narrator_memory=prepared,
+            )
+            for turn in range(2, 32):
+                store.append_turn(turn, "wait", f"event {turn}", {})
+            store.queue_compaction_job()
+            candidate = store.claim_compaction_job()
+            seal_id = prepared.entities[0].id
+            output = StoryMemoryOutput(
+                events=[StoryEventDraft(
+                    temporary_id="new:event-seal", title="The old seal",
+                    summary="An old wax seal was found.",
+                    sources=[WorkerSourceLink(turn_id=turn.id)
+                             for turn in candidate.turns],
+                )],
+                facts=[WorkerFactDraft(
+                    subject_id=seal_id,
+                    text=("A brittle old red wax flake bearing a broken crescent "
+                          "was found beneath the eastern door latch."),
+                    visibility="known",
+                    source=WorkerSourceLink(
+                        turn_id=candidate.turns[0].id,
+                        evidence=("A brittle flake of old red wax stamped with a "
+                                  "broken crescent was found beneath the eastern "
+                                  "door latch."),
+                    ),
+                )],
+            )
+            accepted = store.apply_job_compaction(
+                CompactionProposal(candidate, output)
+            )
+            with store._connect() as db:
+                facts = db.execute(
+                    "SELECT origin FROM facts WHERE subject_id = ?", (seal_id,)
+                ).fetchall()
+            return accepted and [row[0] for row in facts] == ["narrator"]
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/worker_fact_copy_is_deduplicated",
+          worker_fact_copy_is_deduplicated)
+
+    def hook_duplicates_and_historical_updates():
+        from game.memory import (CampaignStore, CompactionProposal, StoryEventDraft,
+                                 StoryMemoryOutput, WorkerHookDraft, WorkerSourceLink)
+        from game.schema import EntityProposal, HookProposal, NarratorMemoryProposals
+        with tempfile.TemporaryDirectory() as directory:
+            store = CampaignStore(os.path.join(directory, "campaign.sqlite3"))
+            for turn in range(1, 32):
+                proposals = NarratorMemoryProposals()
+                if turn == 1:
+                    proposals.new_entities = [EntityProposal(
+                        temporary_id="new:mara", kind="person", name="Mara")]
+                    anchor = "new:mara"
+                else:
+                    anchor = store.resolve_alias("Mara")
+                if turn in (1, 2, 5):
+                    title = {1: "Mara's lantern", 2: "Mara’s lantern", 5: "Mara's key"}[turn]
+                    proposals.hooks = [HookProposal(action="open", title=title,
+                        summary=f"Latest agreement at turn {turn}", anchor_ref=anchor)]
+                store.commit_completed_turn(
+                    state_data={"session_turn": turn}, player_name="A", current_turn=turn,
+                    player_input="ask Mara", narrative=f"Mara's agreement at turn {turn}",
+                    state_changes={}, accepted_changes={},
+                    narrator_memory=store.prepare_narrator_memory(proposals))
+            store.queue_compaction_job()
+            candidate = store.claim_compaction_job()
+            lantern = next(h for h in candidate.hooks if h.opened_turn_id == 1)
+            key = next(h for h in candidate.hooks if h.opened_turn_id == 5)
+            output = StoryMemoryOutput(events=[StoryEventDraft(
+                temporary_id="new:event-agreements", title="Agreements", summary="Mara made agreements.",
+                sources=[WorkerSourceLink(turn_id=t.id) for t in candidate.turns])],
+                hooks=[WorkerHookDraft(action="reinforce", hook_id=key.id,
+                    summary="Wrong earlier source", source=WorkerSourceLink(turn_id=1))])
+            with store._connect() as db:
+                error = store._story_memory_error(db, CompactionProposal(candidate, output))
+            if not error or "opened at source 5" not in error:
+                return False
+            output.hooks = [WorkerHookDraft(action="reinforce", hook_id=lantern.id,
+                summary="Older agreement", source=WorkerSourceLink(turn_id=1)),
+                WorkerHookDraft(action="open", title="Mara’s lantern",
+                    anchor_entity_id=store.resolve_alias("Mara"),
+                    source=WorkerSourceLink(turn_id=1))]
+            if not store.apply_job_compaction(CompactionProposal(candidate, output)):
+                return False
+            with store._connect() as db:
+                rows = db.execute("SELECT summary, last_reinforced_turn_id FROM hooks WHERE id = ?", (lantern.id,)).fetchone()
+                count = db.execute("SELECT count(*) FROM hooks").fetchone()[0]
+            return count == 2 and tuple(rows) == ("Latest agreement at turn 2", 2)
+    check("memory/hook_duplicates_and_historical_updates", hook_duplicates_and_historical_updates)
+
+    # A later batch may append to an open arc only when its new event shares an
+    # explicit entity link. Positions remain chronological inside that arc.
+    def story_memory_appends_related_events_to_an_arc():
+        from game.memory import (
+            ArcRefreshCandidate, ArcSummaryOutput, CampaignStore,
+            CompactionProposal, StoryEventDraft, StoryMemoryOutput, WorkerArcDraft,
+            WorkerEventEntityLink, WorkerSourceLink,
+            mandatory_state_keys,
+        )
+        from game.schema import EntityProposal, NarratorMemoryProposals
+        tmpdir = tempfile.mkdtemp()
+        try:
+            store = CampaignStore(os.path.join(tmpdir, "campaign.sqlite3"))
+            prepared = store.prepare_narrator_memory(NarratorMemoryProposals(
+                new_entities=[EntityProposal(
+                    temporary_id="new:old-bridge", kind="location", name="Old Bridge"
+                )],
+            ))
+            store.commit_completed_turn(
+                state_data={"session_turn": 1}, player_name="A", current_turn=1,
+                player_input="I inspect the bridge.",
+                narrative="Mara warns that the bridge is cracked.",
+                state_changes={"location": "Old Bridge"}, accepted_changes={},
+                narrator_memory=prepared,
+            )
+            for turn in range(2, 47):
+                narrative = (
+                    "The Old Bridge groans under the rain."
+                    if turn == 20 else f"event {turn}"
+                )
+                store.append_turn(turn, f"action {turn}", narrative, {})
+
+            store.queue_compaction_job()
+            first = store.claim_compaction_job()
+            bridge_id = next(
+                entity.id for entity in first.entities if entity.name == "Old Bridge"
+            )
+            first_output = StoryMemoryOutput(
+                events=[StoryEventDraft(
+                    temporary_id="new:event-bridge-warning",
+                    title="The bridge warning",
+                    summary="Mara warned that the Old Bridge was cracked.",
+                    sources=[WorkerSourceLink(
+                        turn_id=turn.id,
+                        evidence=(
+                            "Mara warns that the bridge is cracked."
+                            if turn.turn_number == 1
+                            else f"Narrator: event {turn.turn_number}"
+                        ),
+                    ) for turn in first.turns],
+                    entities=[WorkerEventEntityLink(
+                        entity_id=bridge_id, role="location"
+                    )],
+                    covered_state_keys=[
+                        key for turn in first.turns
+                        for key in mandatory_state_keys(turn)
+                    ],
+                    arc_ref="new:arc-old-bridge",
+                )],
+                new_arcs=[WorkerArcDraft(
+                    temporary_id="new:arc-old-bridge", title="The Old Bridge",
+                    summary="The damaged bridge may shape later travel.",
+                )],
+            )
+            first_accepted = store.apply_job_compaction(CompactionProposal(
+                first, first_output
+            ))
+            with store._connect() as db:
+                arc_id = db.execute("SELECT id FROM arcs").fetchone()[0]
+
+            store.queue_compaction_job()
+            second = store.claim_compaction_job()
+            related_arc_visible = any(arc.id == arc_id for arc in second.arcs)
+            second_bridge_id = next(
+                entity.id for entity in second.entities if entity.name == "Old Bridge"
+            )
+            second_output = StoryMemoryOutput(events=[StoryEventDraft(
+                temporary_id="new:event-bridge-groans",
+                title="The bridge worsens",
+                summary="Rain put more strain on the cracked Old Bridge.",
+                sources=[WorkerSourceLink(
+                    turn_id=turn.id,
+                    evidence=(
+                        "The Old Bridge groans under the rain."
+                        if turn.turn_number == 20
+                        else f"Narrator: event {turn.turn_number}"
+                    ),
+                ) for turn in second.turns],
+                entities=[WorkerEventEntityLink(
+                    entity_id=second_bridge_id, role="location"
+                )],
+                arc_ref=arc_id,
+            )])
+            second_accepted = store.apply_job_compaction(CompactionProposal(
+                second, second_output
+            ))
+            refresh = store.claim_background_job()
+            refresh_is_complete = (
+                isinstance(refresh, ArcRefreshCandidate)
+                and len(refresh.events) == 2
+                and len(refresh.turns) == 30
+            )
+            incomplete_rejected = not store.apply_arc_summary(CompactionProposal(
+                refresh,
+                ArcSummaryOutput(
+                    summary="The bridge warning and later damage form one story.",
+                    covered_event_ids=[refresh.event_ids[0]],
+                    covered_source_turn_ids=list(refresh.turn_ids),
+                ),
+            ))
+            retried = store.requeue_retryable_jobs() == 1
+            refresh = store.claim_background_job()
+            refresh_accepted = store.apply_arc_summary(CompactionProposal(
+                refresh,
+                ArcSummaryOutput(
+                    summary=(
+                        "Mara warned that the Old Bridge was cracked, and later rain "
+                        "put it under greater strain."
+                    ),
+                    covered_event_ids=list(refresh.event_ids),
+                    covered_source_turn_ids=list(refresh.turn_ids),
+                ),
+            ))
+            with store._connect() as db:
+                positions = [
+                    row[0] for row in db.execute(
+                        "SELECT position FROM arc_events WHERE arc_id = ? "
+                        "ORDER BY position", (arc_id,)
+                    )
+                ]
+                arcs = db.execute("SELECT count(*) FROM arcs").fetchone()[0]
+                sources = db.execute(
+                    """SELECT count(*) FROM event_sources es
+                       JOIN arc_events ae ON ae.event_id = es.event_id
+                       WHERE ae.arc_id = ?""", (arc_id,)
+                ).fetchone()[0]
+                refreshed_summary = db.execute(
+                    "SELECT summary FROM arcs WHERE id = ?", (arc_id,)
+                ).fetchone()[0]
+            return (
+                first_accepted and related_arc_visible and second_accepted
+                and refresh_is_complete and incomplete_rejected and retried
+                and refresh_accepted
+                and bridge_id == second_bridge_id and positions == [0, 1]
+                and arcs == 1 and sources == 30 and len(store.recent_turns()) == 16
+                and "greater strain" in refreshed_summary
+            )
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/story_memory_appends_related_events_to_an_arc",
+          story_memory_appends_related_events_to_an_arc)
+
+    # Markdown is a readable audit export. Editing it cannot change SQLite.
+    def campaign_markdown_export_is_read_only():
+        from game.identity import new_stable_id
+        from game.memory import CampaignStore, _utc_now
+        tmpdir = tempfile.mkdtemp()
+        try:
+            store = CampaignStore(os.path.join(tmpdir, "campaign.sqlite3"))
+            store.save_state({"session_turn": 1}, "Aldric", 1)
+            turn_id = store.append_turn(
+                1, "I leave the cave.", "The wounded bear remains inside.", {}
+            )
+            location_id = new_stable_id("location")
+            fact_id = new_stable_id("fact")
+            event_id = new_stable_id("event")
+            now = _utc_now()
+            with store._write_lock, store._connect() as db:
+                db.execute(
+                    """INSERT INTO entities (
+                           id, kind, name, created_turn_id, created_at
+                       ) VALUES (?, 'location', 'Bear Cave', ?, ?)""",
+                    (location_id, turn_id, now),
+                )
+                db.execute(
+                    """INSERT INTO facts (
+                           id, subject_id, text, visibility, status, origin,
+                           source_turn_id, evidence, created_at
+                       ) VALUES (?, ?, ?, 'hidden', 'active', 'narrator', ?, ?, ?)""",
+                    (
+                        fact_id, location_id, "The bear survived.", turn_id,
+                        "The wounded bear remains inside.", now,
+                    ),
+                )
+                db.execute(
+                    """INSERT INTO events (
+                           id, title, summary, first_turn_id, last_turn_id, created_at
+                       ) VALUES (?, 'Retreat from the cave', ?, ?, ?, ?)""",
+                    (event_id, "Aldric left a wounded bear behind.", turn_id, turn_id, now),
+                )
+                db.execute(
+                    """INSERT INTO event_sources (event_id, turn_id, evidence)
+                       VALUES (?, ?, ?)""",
+                    (event_id, turn_id, "The wounded bear remains inside."),
+                )
+            target = store.export_markdown(os.path.join(tmpdir, "campaign.md"))
+            rendered = target.read_text(encoding="utf-8")
+            target.write_text("not authoritative\n", encoding="utf-8")
+            return (
+                "Campaign export: Aldric" in rendered
+                and "Retreat from the cave" in rendered
+                and "Fact [hidden" in rendered
+                and "The wounded bear remains inside." in rendered
+                and store.load_state() == {"session_turn": 1}
+            )
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/campaign_markdown_export_is_read_only",
+          campaign_markdown_export_is_read_only)
+
+    # The Phase 7 baseline drives 200 turns through the real campaign store. This
+    # check protects the fixture and its known-good retrieval paths. The standalone
+    # report records known failures without making the ordinary suite fail on them.
+    def deterministic_memory_longplay_baseline_runs():
+        from tests.memory_longplay import run_scenario
+        tmpdir = tempfile.mkdtemp()
+        try:
+            result = run_scenario(os.path.join(tmpdir, "campaign.sqlite3"))
+            callbacks = {
+                check["name"]: check["passed"]
+                for check in result["callback_checks"]
+            }
+            safety = {
+                check["name"]: check["passed"]
+                for check in result["safety_checks"]
+            }
+            return (
+                result["turns"] == 200
+                and result["recent_turns"] <= 30
+                and result["accepted_story_jobs"] == 12
+                and result["metrics"]["fact_storage_rate"] == 1.0
+                and result["metrics"]["final_prompt_fits"]
+                and callbacks["return_to_old_location"]
+                and callbacks["moved_item"]
+                and callbacks["npc_alias"]
+                and callbacks["unresolved_promise"]
+                and safety["worker_failure_keeps_sources"]
+                and safety["old_source_fallback"]
+                and safety["reload"]
+            )
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/deterministic_200_turn_baseline",
+          deterministic_memory_longplay_baseline_runs)
+
+    def live_memory_runner_is_guarded_and_complete():
+        from types import SimpleNamespace
+        from game.stats import usage_counts
+        from tests.memory_live import CALLBACK_TARGETS, TOTAL_TURNS, planned_actions
+        usage = SimpleNamespace(
+            prompt_tokens=1200,
+            completion_tokens=300,
+            prompt_tokens_details=SimpleNamespace(cached_tokens=800),
+        )
+        return (
+            len(planned_actions()) == TOTAL_TURNS == 200
+            and set(CALLBACK_TARGETS) == {195, 196, 197, 198, 199, 200}
+            and usage_counts(usage) == (1200, 300, 800)
+        )
+    check("memory/live_200_turn_runner_is_guarded",
+          live_memory_runner_is_guarded_and_complete)
+
+    # A late database failure rolls the typed records back and leaves the source turns
+    # visible. The job records the failure instead of crashing the game loop.
+    def story_memory_write_failure_is_atomic():
+        from game.memory import (
+            CampaignStore, CompactionProposal, StoryEventDraft, StoryMemoryOutput,
+            WorkerSourceLink,
+        )
+        tmpdir = tempfile.mkdtemp()
+        try:
+            store = CampaignStore(os.path.join(tmpdir, "campaign.sqlite3"))
+            for turn in range(1, 32):
+                store.append_turn(turn, "act", f"event {turn}", {})
+            job_id = store.queue_compaction_job()
+            candidate = store.claim_compaction_job()
+            output = StoryMemoryOutput(events=[StoryEventDraft(
+                temporary_id="new:event-opening", title="Opening",
+                summary="The opening events.",
+                sources=[WorkerSourceLink(
+                    turn_id=turn.id,
+                    evidence=f"Narrator: event {turn.turn_number}",
+                ) for turn in candidate.turns],
+            )])
+            with store._connect() as db:
+                db.execute(
+                    """CREATE TRIGGER reject_story_event BEFORE INSERT ON events
+                       BEGIN SELECT RAISE(ABORT, 'test failure'); END"""
+                )
+            rejected = not store.apply_job_compaction(CompactionProposal(
+                candidate, output
+            ))
+            with store._connect() as db:
+                events = db.execute("SELECT count(*) FROM events").fetchone()[0]
+                sources = db.execute(
+                    "SELECT count(*) FROM event_sources"
+                ).fetchone()[0]
+            job = store.background_job(job_id)
+            return (
+                rejected and events == 0 and sources == 0
+                and job["status"] == "failed" and "test failure" in job["error"]
+                and len(store.recent_turns()) == 31
+            )
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/story_memory_write_failure_is_atomic",
+          story_memory_write_failure_is_atomic)
+
+    # API failures retry through the same job on a later turn. Interrupted work returns
+    # to the queue, while stale schema or source revisions stay failed for inspection.
+    def durable_jobs_retry_and_reject_stale_work():
+        from game.memory import CampaignStore
+        tmpdir = tempfile.mkdtemp()
+        try:
+            retry_store = CampaignStore(os.path.join(tmpdir, "retry.sqlite3"))
+            for turn in range(1, 32):
+                retry_store.append_turn(turn, "act", f"event {turn}", {})
+            retry_id = retry_store.queue_compaction_job()
+            first = retry_store.claim_compaction_job()
+            failed = retry_store.fail_background_job(first.job_id, "network timeout")
+            requeued_id = retry_store.queue_compaction_job()
+            second = retry_store.claim_compaction_job()
+            recovered = retry_store.recover_interrupted_jobs()
+            recovered_row = retry_store.background_job(retry_id)
+            third = retry_store.claim_compaction_job()
+            fell_back = retry_store.fail_background_job(
+                third.job_id, "network timeout"
+            )
+            third_row = retry_store.background_job(retry_id)
+            retry_attempts = retry_store.background_job_attempts(retry_id)
+
+            schema_store = CampaignStore(os.path.join(tmpdir, "schema.sqlite3"))
+            for turn in range(1, 32):
+                schema_store.append_turn(turn, "act", f"event {turn}", {})
+            schema_id = schema_store.queue_compaction_job()
+            with schema_store._write_lock, schema_store._connect() as db:
+                payload = _json.loads(
+                    db.execute(
+                        "SELECT payload_json FROM background_jobs WHERE id = ?",
+                        (schema_id,),
+                    ).fetchone()[0]
+                )
+                payload["schema_version"] = -1
+                db.execute(
+                    "UPDATE background_jobs SET payload_json = ? WHERE id = ?",
+                    (_json.dumps(payload), schema_id),
+                )
+            schema_claim = schema_store.claim_compaction_job()
+            schema_row = schema_store.background_job(schema_id)
+            schema_not_requeued = schema_store.queue_compaction_job() is None
+
+            source_store = CampaignStore(os.path.join(tmpdir, "source.sqlite3"))
+            for turn in range(1, 32):
+                source_store.append_turn(turn, "act", f"event {turn}", {})
+            source_id = source_store.queue_compaction_job()
+            with source_store._write_lock, source_store._connect() as db:
+                db.execute(
+                    "UPDATE background_jobs SET source_revision = 999 WHERE id = ?",
+                    (source_id,),
+                )
+            source_claim = source_store.claim_compaction_job()
+            source_row = source_store.background_job(source_id)
+
+            return (
+                failed and retry_id == requeued_id == first.job_id == second.job_id
+                and second.schema_version == third.schema_version
+                and second.previous_error == "network timeout"
+                and third.previous_error == "process stopped before acceptance"
+                and recovered == 1 and recovered_row["status"] == "queued"
+                and fell_back and third_row["status"] == "accepted"
+                and third_row["attempts"] == 3
+                and retry_store.background_job_used_fallback(retry_id)
+                and [row["outcome"] for row in retry_attempts]
+                    == ["worker_error", "fallback"]
+                and len(retry_store.recent_turns()) == 16
+                and schema_claim is None and schema_row["status"] == "failed"
+                and schema_row["error"] == "stale job schema" and schema_not_requeued
+                and len(schema_store.recent_turns()) == 31
+                and source_claim is None and source_row["status"] == "failed"
+                and source_row["error"] == "stale source revision"
+                and len(source_store.recent_turns()) == 31
+            )
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/durable_jobs_retry_and_reject_stale_work",
+          durable_jobs_retry_and_reject_stale_work)
+
+    # GameSession dispatches and accepts the persisted job. The worker only returns a
+    # proposal; the game thread performs every database write.
+    def session_uses_durable_compaction_job():
+        import time
+        import game.session as session_module
+        from game.memory import (
+            CampaignStore, StoryEventDraft, StoryMemoryOutput, WorkerSourceLink,
+        )
+        from game.session import GameSession
+        tmpdir = tempfile.mkdtemp()
+        session = None
+        real_compact = session_module.compact_candidate
+        try:
+            store = CampaignStore(os.path.join(tmpdir, "campaign.sqlite3"))
+            for turn in range(1, 32):
+                store.append_turn(turn, "act", f"event {turn}", {})
+
+            def fake_compact(_client, candidate, **_kwargs):
+                return StoryMemoryOutput(events=[StoryEventDraft(
+                    temporary_id="new:event-opening", title="Opening",
+                    summary="The opening events.",
+                    sources=[WorkerSourceLink(
+                        turn_id=turn.id,
+                        evidence=f"Narrator: event {turn.turn_number}",
+                    ) for turn in candidate.turns],
+                )])
+
+            session_module.compact_candidate = fake_compact
+            session = GameSession(
+                _make_state(has_npc=None), store, None, "test", lambda current: {}
+            )
+            started = session.start_compaction_if_needed()
+            deadline = time.time() + 1
+            while session._worker._future is not None \
+                    and not session._worker._future.done():
+                if time.time() >= deadline:
+                    return False
+                time.sleep(0.001)
+            messages = session.apply_background_results()
+            with store._connect() as db:
+                job = db.execute(
+                    "SELECT status, attempts FROM background_jobs"
+                ).fetchone()
+            return (
+                started and job["status"] == "accepted" and job["attempts"] == 1
+                and len(store.recent_turns()) == 16
+                and any("turns 1-15" in message for message in messages)
+            )
+        finally:
+            session_module.compact_candidate = real_compact
+            if session is not None:
+                session.close()
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/session_uses_durable_compaction_job",
+          session_uses_durable_compaction_job)
+
+    # A completed turn and its resulting campaign snapshot commit or roll back together.
+    def turn_commit_is_atomic():
+        import sqlite3
+        from game.memory import CampaignStore
+        tmpdir = tempfile.mkdtemp()
+        try:
+            store = CampaignStore(os.path.join(tmpdir, "campaign.sqlite3"))
+            store.save_state({"session_turn": 1}, "Aldric", 1)
+            store.commit_completed_turn(
+                state_data={"session_turn": 2, "hp": 7}, player_name="Aldric",
+                current_turn=2, player_input="advance", narrative="You advance.",
+                state_changes={}, accepted_changes={"hp": {"before": 10, "after": 7}},
+            )
+            turn = store.recent_turns()[0]
+            first_ok = (store.load_state()["session_turn"] == 2
+                        and turn.accepted_changes["hp"]["after"] == 7)
+            try:
+                store.commit_completed_turn(
+                    state_data={"session_turn": 99}, player_name="Aldric",
+                    current_turn=2, player_input="duplicate", narrative="No.",
+                    state_changes={}, accepted_changes={},
+                )
+            except sqlite3.IntegrityError:
+                pass
+            else:
+                return False
+            return first_ok and store.load_state()["session_turn"] == 2
+        finally:
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+    check("memory/turn_and_state_commit_atomically", turn_commit_is_atomic)
+
+    # A finished proposal still owns the worker slot until the game loop drains it.
+    def compaction_worker_does_not_duplicate():
+        import threading
+        import time
+        from game.memory import (
+            ArchiveCandidate, CompactionWorker, StoryEventDraft, StoryMemoryOutput,
+            WorkerSourceLink,
+        )
+        started = threading.Event()
+        release = threading.Event()
+
+        def compact(_candidate):
+            started.set()
+            release.wait(1)
+            return StoryMemoryOutput(events=[StoryEventDraft(
+                temporary_id="new:event-done", title="Done",
+                summary="Done for the worker-slot test.",
+                sources=[WorkerSourceLink(
+                    turn_id=1, evidence="worker slot evidence"
+                )],
+            )])
+
+        candidate = ArchiveCandidate(revision=1, turns=())
+        worker = CompactionWorker(compact)
+        try:
+            first = worker.submit(candidate)
+            started.wait(1)
+            blocked_while_running = not worker.submit(candidate)
+            release.set()
+            deadline = time.time() + 1
+            while worker._future is not None and not worker._future.done():
+                if time.time() >= deadline:
+                    return False
+                time.sleep(0.001)
+            blocked_before_drain = not worker.submit(candidate)
+            drained = len(worker.drain()) == 1
+            allowed_after_drain = worker.submit(candidate)
+            return (first and blocked_while_running and blocked_before_drain
+                    and drained and allowed_after_drain)
+        finally:
+            release.set()
+            worker.close()
+    check("memory/worker_waits_for_result_drain", compaction_worker_does_not_duplicate)
 
     # The playbook parses into per-beat sections; load returns the right body.
     def playbook_loads():
@@ -1328,7 +3875,7 @@ def run_engine_tests() -> bool:
         st = _make_state(has_npc=None)
         st.day, st.weather, st.coin = 5, "dry heat", 42
         st2, hc2 = logs.state_from_dict(logs._state_to_dict(st, ["a", "b"]))
-        full = st2.day == 5 and st2.weather == "dry heat" and st2.coin == 42 and hc2 == ["a", "b"]
+        full = st2.day == 5 and st2.weather == "dry heat" and st2.coin == 42 and hc2 == []
         st.coin = None
         st3, _ = logs.state_from_dict(logs._state_to_dict(st, []))
         return full and st3.coin is None
@@ -1343,45 +3890,17 @@ def run_engine_tests() -> bool:
         return st.coin is None and st.day == 1 and st.weather == ""
     check("engine/legacy_save_coin_grace", legacy_dict_grace)
 
-    # ── retrieval trimming / search / recall ────────────────────────────────────
+    # ── current context and cold retrieval ──────────────────────────────────────
 
-    # Prompt injection keeps a region log's header + first section + last visits; the file stays whole.
-    def trim_log_caps():
-        from game.game_logic import _trim_log
-        log = "# Place\n\n## Discovery\n\nfirst\n" + "".join(
-            f"\n## Turn {i}\n\nvisit {i}\n" for i in range(1, 8))
-        t = _trim_log(log)
-        capped = ("Discovery" in t and "Turn 7" in t and "Turn 6" in t
-                  and "Turn 3" not in t and "omitted" in t)
-        short = "# P\n\n## Discovery\n\nx"
-        return capped and _trim_log(short) == short
-    check("logic/region_log_injection_trimmed", trim_log_caps)
-
-    # /find hits durable state AND the recent turns, recent hits first.
-    def search_finds():
-        from game.game_logic import format_search
+    # Current context comes from engine state, never prose files.
+    def current_context_has_no_prose_logs():
         st = _make_state(has_npc=None)
-        st.quests.append(QuestData(id="q1", title="The Miller's Debt", description="collect"))
-        st.world_facts.append(WorldFact(text="The bridge burned", location="Wrenhold"))
-        r1 = format_search(st, "miller")
-        r2 = format_search(st, "bridge")
-        r3 = format_search(st, "zeppelin")
-        r4 = format_search(st, "lantern", ["[Turn 3] Player: I light the lantern | It glows."])
-        return ("Miller" in r1 and "bridge" in r2.lower()
-                and "Nothing recorded" in r3 and "[recent]" in r4)
-    check("logic/find_searches_state_and_recent_turns", search_finds)
+        st.location = "Greyhook Mill"
+        block = build_retrieval_context(st, "I look around")
+        return "REGION LOG" not in block and "OLDER ENGINE NOTES" not in block
+    check("logic/current_context_has_no_prose_logs", current_context_has_no_prose_logs)
 
-    # Recall matches inflected forms and place names, not only exact words.
-    def recall_stems():
-        from game.game_logic import recall_memories
-        st = _make_state(has_npc=None)
-        st.world_facts.append(WorldFact(text="Cleared the rats from the cellar",
-                                        location="Greyhook Mill"))
-        by_inflection = recall_memories(st, "tell me about the mills")
-        by_location = recall_memories(st, "what happened at greyhook?")
-        return (any("rats" in h for h in by_inflection)
-                and any("rats" in h for h in by_location))
-    check("logic/recall_matches_inflections_and_places", recall_stems)
+    # Old saves remain readable; the engine no longer writes this format.
 
     # ── character sheet: export → parse → apply roundtrip, and hand-written ─────
 
@@ -1397,8 +3916,8 @@ def run_engine_tests() -> bool:
         st.consumables = [ConsumableData("healing draught", "heal_20", "a stoppered vial")]
         st.quests.append(QuestData(id="q", title="The Debt", description="paid in full",
                                    status="completed"))
-        st.world_facts.append(WorldFact(text="The bridge burned", location="Wrenhold"))
-        sheet = logs.parse_character_sheet(logs.format_character_sheet(st))
+        sheet = logs.parse_character_sheet(logs.format_character_sheet(st, [
+            {"text": "The bridge burned", "status": "active"}]))
         if sheet is None:
             return False
         fresh = _make_state(has_npc=None)
@@ -1460,21 +3979,6 @@ def run_engine_tests() -> bool:
         return not any(ch in s for ch in '<>:"\\|?*') and " " not in s
     check("ui/slugify_windows_safe_filenames", slugify_safe)
 
-    # The pixel sky renders a full 4×_SKY_W half-block grid for every theme, any
-    # hour, every weather shape, and moon-cycle days — no holes, no exceptions.
-    def sky_diorama():
-        from game import palette
-        from game.tui import _render_sky, _SKY_W
-        for theme in palette.THEMES.values():
-            for hour in (0, 5.9, 6, 9.5, 12, 17.9, 18, 22):
-                for wx in ("", "grey drizzle", "storm brooding", "first snow",
-                           "fog on the water", "high dry heat"):
-                    for day in (1, 8, 15, 22, 100):
-                        lines = _render_sky(hour, wx, day, theme).plain.split("\n")
-                        if len(lines) != 4 or any(l != "▀" * _SKY_W for l in lines):
-                            return False
-        return True
-    check("ui/sky_diorama_renders_all_conditions", sky_diorama)
 
     # ── driver: quest banners + turn resilience (no API — call_llm is stubbed) ──
 
@@ -1522,11 +4026,11 @@ def run_engine_tests() -> bool:
         try:
             driver.call_llm = always_fail
             ui = _UI()
-            resp, streamed = driver._call_turn(ui, None, "sys", st, [], "hi")
+            resp, streamed = driver._call_turn(ui, None, "sys", st, "hi")
             hard_fail = (resp is None and calls[0] == 2 and len(ui.ended) == 2
                          and any("narrator couldn't be reached" in l for l in ui.lines))
             driver.call_llm, calls[0] = flaky, 0
-            resp2, _ = driver._call_turn(_UI(), None, "sys", st, [], "hi")
+            resp2, _ = driver._call_turn(_UI(), None, "sys", st, "hi")
             return hard_fail and resp2 is not None and resp2.narrative == "fine"
         finally:
             driver.call_llm = real
@@ -1936,8 +4440,7 @@ def run_engine_tests() -> bool:
         return spent and unchanged and st.find_capability("Hedge-witchery").charges == 2
     check("adjudicator/capability_used_out_of_combat_spends_a_charge", adj_out_of_combat_spends_a_charge)
 
-    def effects_save_grace():
-        # The rename landed mid-life: old saves wrote these under "buffs".
+    def effects_save_roundtrip():
         st = _make_state(has_npc=None)
         st.effects.append(StatusEffect("dot", 3, 2, "burning"))
         orig = logs.SAVES_DIR
@@ -1945,349 +4448,61 @@ def run_engine_tests() -> bool:
         try:
             logs.SAVES_DIR = os.path.join(tmpdir, "saves")
             logs.save_game(st, [], slot="fx")
-            path = os.path.join(logs.SAVES_DIR, "fx.json")
-            data = _json.load(open(path, encoding="utf-8"))
             round_tripped = (logs.load_game("fx")[0].effects[0].label == "burning")
-            # Rewrite it the old way and confirm it still loads.
-            data["buffs"] = [{"kind": "damage", "amount": 4, "rounds_left": 2}]
-            del data["effects"]
-            _json.dump(data, open(path, "w", encoding="utf-8"))
-            legacy = logs.load_game("fx")[0]
         finally:
             logs.SAVES_DIR = orig
             import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
-        return (round_tripped and len(legacy.effects) == 1
-                and legacy.damage_buff == 4 and legacy.effects[0].label == "")
-    check("adjudicator/effects_save_roundtrip_and_legacy_buffs_key", effects_save_grace)
+        return round_tripped
+    check("adjudicator/effects_save_roundtrip", effects_save_roundtrip)
 
-    # ── memory: arc sealing (the synopsis funnel fix) ───────────────────────────
-
-    # An oversized synopsis seals VERBATIM into an arc and stays recallable a paragraph at a time.
-    def arc_seal_and_recall():
-        from game import game_logic as gl
-        st = _make_state(has_npc=None)
-        st.session_turn, st.day = 40, 5
-        st.arc_started_turn, st.arc_started_day = 1, 1
-
-        # Below the threshold: nothing seals, synopsis keeps rolling as before.
-        st.synopsis = "short so far."
-        untouched = (gl.maybe_seal_arc(None, st) is False and not st.arcs)
-
-        # Over the threshold: seal. Stub the model call — no API in the engine suite.
-        st.synopsis = ("Bollard the dockhand swore to help. " * 100).strip()
-        long_text = st.synopsis
-        real = gl.seal_arc
-        try:
-            gl.seal_arc = lambda *a, **k: {"title": "The Long Wait",
-                                           "bridge": "Bollard still owes a debt."}
-            sealed = gl.maybe_seal_arc(None, st)
-        finally:
-            gl.seal_arc = real
-        arc = st.arcs[0] if st.arcs else None
-        ok_seal = (sealed and arc is not None
-                   and arc.title == "The Long Wait"
-                   and arc.text == long_text          # sealed verbatim, never rewritten
-                   and arc.turn_start == 1 and arc.turn_end == 40
-                   and arc.day_start == 1 and arc.day_end == 5
-                   and st.synopsis == "Bollard still owes a debt."   # fresh bridge
-                   and st.arc_started_turn == 40)     # next stretch starts here
-
-        # The sealed past must still be reachable, or filing it is just losing it.
-        found = gl.format_search(st, "Bollard")
-        recalled = gl.recall_memories(st, "what did Bollard the dockhand promise?")
-        in_index = "The Long Wait" in st.to_prompt_string()
-
-        # A failed seal must change nothing (memory is never lost).
-        st2 = _make_state(has_npc=None)
-        st2.synopsis = "x" * (gl.ARC_SEAL_CHARS + 10)
-        try:
-            gl.seal_arc = lambda *a, **k: None
-            failed = gl.maybe_seal_arc(None, st2)
-        finally:
-            gl.seal_arc = real
-        ok_fail = (failed is False and not st2.arcs
-                   and st2.synopsis == "x" * (gl.ARC_SEAL_CHARS + 10))
-
-        return (untouched and ok_seal and ok_fail and in_index
-                and "The Long Wait" in found
-                and any("The Long Wait" in r for r in recalled))
-    check("memory/arc_seals_instead_of_recompressing", arc_seal_and_recall)
-
-    # Sealed arcs survive saves; pre-arc saves get empty-list grace.
-    def arc_save_roundtrip():
-        from game.engine import ArcSummary, Advancement
+    # Story-memory jobs never delete or rewrite their source turns.
+    def archive_keeps_sources():
+        from game.memory import (
+            CampaignStore, CompactionProposal, StoryMemoryOutput,
+            StoryEventDraft, WorkerSourceLink,
+        )
         tmpdir = tempfile.mkdtemp()
         try:
-            logs.set_data_dir(tmpdir)
-            logs.init_logs()
-            st = _make_state(has_npc=None)
-            st.arcs = [ArcSummary(title="Ash & Salt", text="The harbor burned.",
-                                  turn_start=1, turn_end=30, day_start=1, day_end=4)]
-            st.arc_started_turn, st.arc_started_day = 30, 4
-            st.advancements = [Advancement("mark", "Wary of deep water", "went under",
-                                           earned_turn=12, earned_day=3)]
-            st.advance_marker_quests, st.advance_marker_day = 4, 15
-            logs.save_game(st, [], "arcslot")
-            back = logs.load_game("arcslot")[0]
-            adv_ok = (len(back.advancements) == 1
-                      and back.advancements[0].kind == "mark"
-                      and back.advancements[0].name == "Wary of deep water"
-                      and back.advancements[0].earned_day == 3
-                      and back.advance_marker_quests == 4
-                      and back.advance_marker_day == 15)
-            # A pre-arc save (no key at all) must load fine with no chapters.
-            path = os.path.join(tmpdir, "saves", "arcslot.json")
-            with open(path, "r", encoding="utf-8") as f:
-                raw = _json.load(f)
-            for k in ("arcs", "arc_started_turn", "arc_started_day", "advancements",
-                      "advance_marker_quests", "advance_marker_day"):
-                raw.pop(k, None)
-            with open(path, "w", encoding="utf-8") as f:
-                _json.dump(raw, f)
-            legacy = logs.load_game("arcslot")[0]
-            return (adv_ok
-                    and len(back.arcs) == 1 and back.arcs[0].title == "Ash & Salt"
-                    and back.arcs[0].text == "The harbor burned."
-                    and back.arcs[0].turn_end == 30 and back.arc_started_turn == 30
-                    and legacy.arcs == [] and legacy.arc_started_day == 1
-                    and legacy.advancements == [] and legacy.advance_marker_day == 1)
+            store = CampaignStore(os.path.join(tmpdir, "campaign.sqlite3"))
+            for turn in range(1, 32):
+                store.append_turn(turn, f"action {turn}", f"event {turn}", {})
+            store.queue_compaction_job()
+            candidate = store.claim_compaction_job()
+            source_ids = list(candidate.turn_ids)
+            event = StoryEventDraft(
+                temporary_id="new:event-opening", title="Opening events",
+                summary="The first stretch of the journey.",
+                sources=[WorkerSourceLink(turn_id=turn_id) for turn_id in source_ids],
+            )
+            accepted = store.apply_job_compaction(CompactionProposal(
+                candidate, StoryMemoryOutput(events=[event])
+            ))
+            sources = store.turns_by_id(source_ids)
+            return accepted and len(sources) == 15 and sources[0].narrative == "event 1"
         finally:
-            logs.set_data_dir("logs")
             import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
-    check("memory/arc_save_roundtrip_and_legacy_grace", arc_save_roundtrip)
+    check("memory/archive_keeps_source_turns", archive_keeps_sources)
 
-    # ── onboarding: bundled starters, import resolver, and the creation form ────
-
-    # Bundled starters and pasted sheets resolve to one sheet dict; junk is rejected.
-    def character_templates_and_import():
-        tpls = logs.list_templates()
-        names = {t["name"] for t in tpls}
-        has_starters = "The Retired Duelist" in names and "A Nameless Wanderer" in names
-        no_ref = not any(os.path.basename(t["path"]).startswith("_") for t in tpls)
-        duelist = next(t["path"] for t in tpls if t["name"] == "The Retired Duelist")
-        by_path = logs.load_sheet_source(duelist)                    # a file path
+    # Player-authored sheets still import; no bundled starter files are needed.
+    def character_import():
         by_paste = logs.load_sheet_source("# Ada Vane\n\n**Voice:** clipped\n**Purse:** 9")
         bad = logs.load_sheet_source("no heading here at all")       # unparseable → None
-        return (has_starters and no_ref
-                and by_path and by_path["name"] == "The Retired Duelist"
-                and len(by_path["deeds"]) == 3 and not by_path["weapons"]  # story-first
-                and by_paste and by_paste["name"] == "Ada Vane" and by_paste["coin"] == 9
+        return (by_paste and by_paste["name"] == "Ada Vane" and by_paste["coin"] == 9
                 and bad is None)
-    check("logs/character_templates_and_import", character_templates_and_import)
+    check("logs/character_import", character_import)
 
     def new_game_form_paths():
-        # Drive the real creation modal headless (Textual run_test). Every path —
-        # blank create, template load, import — must resolve to a sheet dict; a bad
-        # import must not deliver; cancel delivers None.
-        import asyncio
-        import threading as _th
-        from game.tui import GameApp, NewGameScreen
-        from textual.widgets import Input, TextArea
-
-        async def drive():
-            app = GameApp(worker=lambda ui: _th.Event().wait())  # hold the app open
-            captured = []
-            async with app.run_test() as pilot:
-                tpls = [(t["name"], logs.load_sheet_source(t["path"]))
-                        for t in logs.list_templates()]
-                # create: fields → sheet dict (Advanced HP set, purse left ungiven)
-                s = NewGameScreen(tpls, logs.load_sheet_source, captured.append)
-                await app.push_screen(s); await pilot.pause()
-                s.query_one("#ng-name", Input).value = "Bramble"
-                s.query_one("#ng-voice", Input).value = "sly"
-                s.query_one("#ng-hp", Input).value = "42"
-                s.query_one("#ng-setting", Input).value = "swamp noir"
-                s._begin(); await pilot.pause()
-                r = captured[-1]
-                create = (r["setting"] == "swamp noir" and r["sheet"]["name"] == "Bramble"
-                          and r["sheet"]["tone"] == "sly" and r["sheet"]["max_hp"] == 42
-                          and r["sheet"]["coin"] is None)
-                # template load fills fields and carries its deeds through
-                di = next(i for i, (_, sh) in enumerate(tpls) if sh["deeds"])
-                s2 = NewGameScreen(tpls, logs.load_sheet_source, captured.append)
-                await app.push_screen(s2); await pilot.pause()
-                s2._on_template_pick(str(di))
-                filled = s2.query_one("#ng-name", Input).value == tpls[di][1]["name"]
-                s2._begin(); await pilot.pause()
-                tmpl = filled and captured[-1]["sheet"]["deeds"] == tpls[di][1]["deeds"]
-                # import: junk is rejected (no delivery), a valid paste resolves
-                n = len(captured)
-                s3 = NewGameScreen(tpls, logs.load_sheet_source, captured.append)
-                await app.push_screen(s3); await pilot.pause()
-                s3._set_import(True)
-                s3.query_one("#ng-import-src", TextArea).text = "junk, no heading"
-                s3._begin()
-                rejected = len(captured) == n
-                s3.query_one("#ng-import-src", TextArea).text = "# Ada\n\n**Voice:** clipped"
-                s3.query_one("#ng-import-setting", Input).value = "rooftops"
-                s3._begin(); await pilot.pause()
-                imp = (rejected and captured[-1]["sheet"]["name"] == "Ada"
-                       and captured[-1]["setting"] == "rooftops")
-                # cancel delivers None (worker returns to the main menu)
-                s4 = NewGameScreen(tpls, logs.load_sheet_source, captured.append)
-                await app.push_screen(s4); await pilot.pause()
-                s4._finish(None); await pilot.pause()
-                cancel = captured[-1] is None
-            return create and tmpl and imp and cancel
-        return asyncio.run(drive())
+        import unittest
+        from tests.ui import UITests
+        suite = unittest.TestSuite([
+            UITests("test_onboarding_placeholders_are_not_submitted"),
+            UITests("test_onboarding_custom_preferences_and_cancel"),
+        ])
+        result = unittest.TestResult()
+        suite.run(result)
+        return result.wasSuccessful()
     check("ui/new_game_form_paths", new_game_form_paths)
 
-    # ── the Director: procedures, threads, tables, pacing ────────────────────
-
-    import random as _random
-    import game.director as director
-    from game.engine import ThreadState
-
-    # Seeds and flavor ride on chance rolls in real play; pin them for the suite
-    # so every check below is deterministic. Each ration gets its own test.
-    director.SEED_CHANCE = 1.0
-    director.FLAVOR_CHANCE = 0.0
-
-    def proc_parse():
-        # The shipped proving procedure parses with all its structure intact.
-        procs = director.load_procedures()
-        p = procs.get("learning-a-skill")
-        if p is None or p.order != "sequence" or not p.cues or not p.blurb:
-            return False
-        ids = [s.id for s in p.stages]
-        bargain = next(s for s in p.stages if s.id == "strike-a-bargain")
-        work = next(s for s in p.stages if s.id == "the-work")
-        proof = next(s for s in p.stages if s.id == "the-proof")
-        return (ids == ["find-a-teacher", "strike-a-bargain", "the-work", "the-proof"]
-                and bargain.optional and work.repeatable and not work.optional
-                and proof.grants == "capability"
-                and all(s.exit and s.guidance for s in p.stages)
-                and p.abort != "")
-    check("director/procedure_parses", proc_parse)
-
-    def thread_sequence():
-        # Sequence advance: completing a later stage sweeps earlier ones (that's
-        # how the fiction skips an optional bargain), and finishing the last
-        # non-optional stage completes the thread and reports the grant.
-        st = _make_state(has_npc=None)
-        st.session_turn = 5
-        out = director.apply_manifest(st, "learning-a-skill")
-        if not (out.opened and out.engaged == "learning-a-skill" and len(st.threads) == 1):
-            return False
-        st.session_turn = 9
-        out = director.apply_manifest(st, "learning-a-skill",
-                                      completed_stage_ids=["the-work"])
-        t = st.threads[0]
-        if not (out.advanced and set(t.done_stages) ==
-                {"find-a-teacher", "strike-a-bargain", "the-work"}
-                and t.last_advanced_turn == 9 and not out.completed):
-            return False
-        out = director.apply_manifest(st, "learning-a-skill",
-                                      completed_stage_ids=["the-proof"])
-        return (out.completed and out.grants == "capability" and st.threads == [])
-    check("director/thread_sequence_sweep_and_complete", thread_sequence)
-
-    def manifest_validates():
-        # Judgment comes from the model; every id is validated here. Unknown
-        # procedure or stage ids are no-ops, and abandoning removes the thread.
-        st = _make_state(has_npc=None)
-        out = director.apply_manifest(st, "no-such-procedure")
-        if out.engaged or st.threads:
-            return False
-        director.apply_manifest(st, "learning-a-skill")
-        out = director.apply_manifest(st, "learning-a-skill",
-                                      completed_stage_ids=["invent-a-stage"])
-        if out.advanced or st.threads[0].done_stages:
-            return False
-        out = director.apply_manifest(st, "learning-a-skill", abandoned=True)
-        return out.abandoned and st.threads == []
-    check("director/manifest_validates_ids", manifest_validates)
-
-    def order_any():
-        # order:any completes in any order with no sweep; optional stages don't
-        # hold the thread open once every required one is done.
-        text = ("# gather-the-story\norder: any\ncues: ask around\n"
-                "## stage: talk-to-witnesses\nexit: heard them out.\nGuidance A.\n"
-                "## stage: walk-the-ground\nexit: seen the place.\nGuidance B.\n"
-                "## stage: a-detour\noptional: true\nexit: whatever.\nGuidance C.\n")
-        p = director.parse_procedure(text)
-        st = _make_state(has_npc=None)
-        st.threads.append(ThreadState(procedure_id="gather-the-story"))
-        t = st.threads[0]
-        director.complete_stages(st, p, t, ["walk-the-ground"])
-        if t.done_stages != ["walk-the-ground"]:  # no sweep for order:any
-            return False
-        if director.thread_done(p, t):
-            return False
-        director.complete_stages(st, p, t, ["talk-to-witnesses"])
-        return director.thread_done(p, t)  # a-detour is optional
-    check("director/order_any_no_sweep_optional_free", order_any)
-
-    def gate():
-        # The free pre-check: a cue word runs the manifest (and offers the
-        # procedure), a plain turn doesn't, and a recently-touched thread keeps
-        # the manifest running on momentum alone.
-        st = _make_state(has_npc=None)
-        run, openable = director.manifest_gate(st, "I ask her to teach me the tides")
-        if not (run and "learning-a-skill" in openable):
-            return False
-        run, openable = director.manifest_gate(st, "I walk north along the wall")
-        if run or openable:
-            return False
-        st.session_turn = 10
-        st.threads.append(ThreadState(procedure_id="learning-a-skill",
-                                      last_engaged_turn=9))
-        run, openable = director.manifest_gate(st, "I keep at it until dusk")
-        if not (run and openable == []):
-            return False
-        st.threads[0].last_engaged_turn = 2  # long idle -> needs a cue again
-        run, _ = director.manifest_gate(st, "I go buy bread")
-        return not run
-    check("director/manifest_gate", gate)
-
-    def table_roll():
-        # Weighted parse, anti-repeat window, and the bounded history.
-        import tempfile
-        with tempfile.TemporaryDirectory() as d:
-            with open(os.path.join(d, "moods.md"), "w", encoding="utf-8") as f:
-                f.write("# moods\n> seed note\n## tone\n- sour (x3)\n- sweet\n- salt\n- ash\n")
-            st = _make_state(has_npc=None)
-            blurb, sections = director.load_table("moods", directory=d)
-            if blurb != "seed note" or sections["tone"][0] != ("sour", "sour", 3):
-                return False
-            rng = _random.Random(7)
-            picks = []
-            for _ in range(20):
-                key, _text = director.roll_table(st, "moods", "tone", directory=d, rng=rng)
-                director.record_pick(st, "moods", "tone", key)
-                picks.append(key)
-            # window is len(items)//2 = 2: no pick may repeat within 2 of itself
-            no_close_repeats = all(p not in picks[max(0, i - 2):i]
-                                   for i, p in enumerate(picks))
-            bounded = len(st.table_history["moods/tone"]) <= director.TABLE_HISTORY_KEEP
-            return no_close_repeats and bounded
-    check("director/table_roll_anti_repeat_and_bounds", table_roll)
-
-    def table_entries():
-        # The guidebook shape: `### name` entries are fleshed-out options sent
-        # WHOLE - the heading is the anti-repetition key, the body is what rides
-        # the prompt, and only ONE entry rides per seed. The shipped character
-        # table uses it.
-        import tempfile
-        with tempfile.TemporaryDirectory() as d:
-            with open(os.path.join(d, "folk.md"), "w", encoding="utf-8") as f:
-                f.write("# folk\n> pick one soul\n\n### the-wary (x2)\nTrusts slowly.\n"
-                        "Watches hands.\n\n### the-open\nTrusts fast, pays for it.\n")
-            st = _make_state(has_npc=None)
-            _, sections = director.load_table("folk", directory=d)
-            items = sections["main"]
-            if items != [("the-wary", "Trusts slowly.\nWatches hands.", 2),
-                         ("the-open", "Trusts fast, pays for it.", 1)]:
-                return False
-            text, picks = director.seed_from_table(st, "folk", directory=d,
-                                                   rng=_random.Random(1))
-            one_entry = (("Trusts slowly." in text) != ("Trusts fast" in text))
-            key_is_slug = picks[0][1] in ("the-wary", "the-open")
-            # the real character.md is entry-shaped: one predisposition per seed
-            ch_text, ch_picks = director.seed_from_table(st, "character")
-            whole = ch_text.count("### ") == 0 and len(ch_picks) == 1
-            return ("pick one soul" in text and one_entry and key_is_slug and whole)
-    check("director/table_entries_send_one_whole_option", table_entries)
 
     def new_beats():
         # recall and plan classify ahead of search/dialogue, so remembering and
@@ -2299,119 +4514,12 @@ def run_engine_tests() -> bool:
                 and cs("I think through my options before going in", st) == "plan"
                 and cs("let's make a plan for the vault", st) == "plan"
                 and cs("I search the courier's body", st) == "search")
-    check("director/recall_and_plan_beats", new_beats)
+    check("logic/recall_and_plan_beats", new_beats)
 
-    def library_parses():
-        # Every shipped procedure parses whole (stages, cues, exits) and every
-        # shipped table loads with framing and at least one section - a broken
-        # file should fail here, not silently at play time.
-        procs = director.load_procedures()
-        if len(procs) < 10:
-            return False
-        for p in procs.values():
-            if not (p.cues and p.stages and p.blurb and p.abort
-                    and all(s.exit and s.guidance for s in p.stages)):
-                return False
-        for name in ("character", "place", "discovery", "complication",
-                     "spoils", "encounter", "sensory"):
-            blurb, sections = director.load_table(name)
-            if not blurb or not sections:
-                return False
-        return True
-    check("director/shipped_library_parses", library_parses)
-
-    def new_triggers():
-        # travel carries an encounter seed, aftermath a spoils seed; a parked
-        # scene's keep-it-moving note rotates the sensory register with it.
-        st = _make_state(has_npc=None)
-        plan = director.build_turn_plan(st, "I set out for the coast", "travel")
-        if not any(t == "encounter" for t, _, _, _ in plan.picks):
-            return False
-        plan = director.build_turn_plan(st, "[the fight is over]", "aftermath")
-        if not any(t == "spoils" for t, _, _, _ in plan.picks):
-            return False
-        st.turns_in_location = 5  # odd counts fire (3, 5, 7…); evens rest the note
-        plan = director.build_turn_plan(st, "I keep waiting", "rest")
-        if not ("KEEP IT MOVING" in plan.injection
-                and "This time," in plan.injection
-                and any(t == "sensory" for t, _, _, _ in plan.picks)):
-            return False
-        st.turns_in_location = 4  # the dampener: the anti-loop note must not loop
-        plan = director.build_turn_plan(st, "I keep waiting", "rest")
-        return "KEEP IT MOVING" not in plan.injection
-    check("director/travel_aftermath_and_sensory_triggers", new_triggers)
-
-    def absence_and_stalled():
-        # Returning somewhere long-left gets the long-absence note (named), and
-        # a stale ACTIVE quest draws quest-stalled where an empty board draws
-        # plant-a-thread.
-        st = _make_state(has_npc=None)
-        st.session_turn = 40
-        st.location = "the Salt Road"
-        st.location_last_seen = {"Blackpier Quay": 10, "the Salt Road": 39}
-        plan = director.build_turn_plan(st, "I head back to Blackpier", "movement")
-        if "Blackpier Quay" not in plan.injection:
-            return False
-        st2 = _state_with_active_quest("q1", "Find the courier", "who killed him")
-        st2.turns_since_quest_activity = director.QUIET_TURNS_BEFORE_PLANTING
-        plan2 = director.build_turn_plan(st2, "I sweep the floor", "small")
-        st3 = _make_state(has_npc=None)
-        st3.session_turn = 20
-        st3.turns_since_quest_activity = director.QUIET_TURNS_BEFORE_PLANTING
-        plan3 = director.build_turn_plan(st3, "I sweep the floor", "small")
-        return ("sat untouched" in plan2.injection
-                and "plant one thing worth wanting" in plan3.injection
-                and "sat untouched" not in plan3.injection)
-    check("director/long_absence_and_quest_stalled", absence_and_stalled)
-
-    def seed_chance_and_streak():
-        # Seeds are a flavour, not a mold: each slot rolls SEED_CHANCE, and two
-        # seeded uses in a row force the next one free-form. A free-form moment
-        # that actually happens (new NPC, no seed riding) resets the streak.
-        try:
-            director.SEED_CHANCE = 0.0  # chance says no -> slot declined
-            st = _make_state(has_npc=None)
-            plan = director.build_turn_plan(st, "I push through the gate", "arrival")
-            if plan.picks or not any(t == "character" for t, _ in plan.declined):
-                return False
-            director.SEED_CHANCE = 1.0
-            # two seeded new faces in a row -> streak hits the limit
-            for i in range(2):
-                plan = director.build_turn_plan(st, "I greet the stranger", "dialogue")
-                if not any(t == "character" for t, _, _, _ in plan.picks):
-                    return False
-                director.commit_plan(st, plan, StateChanges(
-                    npcs=[NPCUpdate(id=f"face-{i}", present=True)]))
-                st.npcs[f"face-{i}"] = NPCRecord(id=f"face-{i}", name=f"F{i}")
-                st.turns_since_new_npc = 3  # keep the glut suppressor out of it
-            if st.seed_streaks.get("character") != 2:
-                return False
-            # third slot is declined despite chance=1.0 (the streak break)...
-            plan = director.build_turn_plan(st, "I greet the newcomer", "dialogue")
-            if any(t == "character" for t, _, _, _ in plan.picks) or \
-                    not any(t == "character" for t, _ in plan.declined):
-                return False
-            # ...and a free-form new face arriving resets the streak,
-            # so the slot opens again.
-            director.commit_plan(st, plan, StateChanges(
-                npcs=[NPCUpdate(id="face-free", present=True)]))
-            if st.seed_streaks.get("character") != 0:
-                return False
-            st.npcs["face-free"] = NPCRecord(id="face-free", name="FF")
-            plan = director.build_turn_plan(st, "I greet the ferryman", "dialogue")
-            ok = any(t == "character" for t, _, _, _ in plan.picks)
-            # streaks survive a save like the rest of the ledger
-            st.seed_streaks["place"] = 1
-            st2, _ = logs.state_from_dict(logs._state_to_dict(st, []))
-            return ok and st2.seed_streaks == st.seed_streaks
-        finally:
-            director.SEED_CHANCE = 1.0
-    check("director/seed_chance_and_streak", seed_chance_and_streak)
 
     def seasons():
         # The engine owns the calendar: season derives from the day counter (+ the
-        # campaign's random start point), rides the TIME line and /time, survives a
-        # save, and turning fires exactly ONE quiet note, then re-syncs.
+        # campaign's random start point), rides the TIME line and /time, and survives a save.
         from game.game_logic import handle_local_command
         st = _make_state(has_npc=None)
         st.season_offset = 0
@@ -2429,35 +4537,10 @@ def run_engine_tests() -> bool:
             return False
         if "early spring" not in handle_local_command("time", st):
             return False
-        # the one-time note: unsynced marker fires it, commit re-syncs, silence after
-        st.day, st.session_turn, st.last_season_seen = 100, 8, 0
-        plan = director.build_turn_plan(st, "I walk on", "movement")
-        if "season-turn" not in plan.notes or "early summer" not in plan.injection:
-            return False
-        director.commit_plan(st, plan, StateChanges())
-        plan2 = director.build_turn_plan(st, "I walk on", "movement")
-        if "season-turn" in plan2.notes:
-            return False
-        # a fresh/legacy save (-1) syncs silently, no note on load
-        st.last_season_seen = -1
-        plan3 = director.build_turn_plan(st, "I walk on", "movement")
-        if "season-turn" in plan3.notes:
-            return False
         st2, _ = logs.state_from_dict(logs._state_to_dict(st, []))
         return st2.season_offset == st.season_offset
-    check("engine/seasons_engine_owned_and_quiet", seasons)
+    check("engine/seasons_engine_owned_and_saved", seasons)
 
-    def rarity_gate():
-        # rarity: parses off the header, defaults common, and rides the offered
-        # line so the manifest judge can gate rare shapes.
-        procs = director.load_procedures()
-        if procs["an-audience"].rarity != "rare" or procs["a-heist"].rarity != "uncommon":
-            return False
-        if procs["learning-a-skill"].rarity != "common" or procs["a-hunt"].rarity != "common":
-            return False
-        p = director.parse_procedure("# x\nrarity: mythic\n## stage: s\nexit: e\nbody\n")
-        return p.rarity == "common"  # unknown values fall back rather than propagate
-    check("director/rarity_parses_and_defaults", rarity_gate)
 
     def npc_ties():
         # Ties: both people must exist, no self-ties, same pair+word updates in
@@ -2492,54 +4575,6 @@ def run_engine_tests() -> bool:
         return st2.npcs["rellan"].ties == ties
     check("engine/npc_ties_emergent_and_validated", npc_ties)
 
-    def fronts():
-        # Fronts: cap, cooldown, the sign requirement, the climax, and every
-        # advance planting a visible world fact. All engine-enforced.
-        from game.game_logic import apply_front_move
-        from game.schema import FrontMove
-        st = _make_state(has_npc=None)
-        st.session_turn = 20
-        ok = apply_front_move(st, FrontMove(action="open", front_id="Dock Ring",
-                                            title="The dock ring", agenda="own the quay fees"))
-        if not ok or st.fronts[0].id != "dock-ring":
-            return False
-        # cooldown: it opened this turn, so it may not move yet
-        if apply_front_move(st, FrontMove(action="advance", front_id="dock-ring",
-                                          sign="fees posted at the mole")) is not None:
-            return False
-        st.session_turn = 31
-        # a sign is required to advance
-        if apply_front_move(st, FrontMove(action="advance", front_id="dock-ring")) is not None:
-            return False
-        if not apply_front_move(st, FrontMove(action="advance", front_id="dock-ring",
-                                              sign="fees posted at the mole",
-                                              sign_location="the quay")):
-            return False
-        fr = st.fronts[0]
-        fact_planted = any(f.text == "fees posted at the mole" and f.location == "the quay"
-                           for f in st.world_facts)
-        if not (fr.clock == 1 and fr.signs == ["fees posted at the mole"] and fact_planted):
-            return False
-        # climax: at FRONT_CLIMAX steps it cannot advance again, only resolve
-        fr.clock = st.FRONT_CLIMAX
-        st.session_turn = 99
-        if apply_front_move(st, FrontMove(action="advance", front_id="dock-ring",
-                                          sign="x")) is not None:
-            return False
-        if not apply_front_move(st, FrontMove(action="resolve", front_id="dock-ring",
-                                              sign="the ring collects at every berth now")):
-            return False
-        if not st.fronts[0].resolved or st.live_fronts():
-            return False
-        # cap: at most MAX_FRONTS live at once
-        for i in range(5):
-            apply_front_move(st, FrontMove(action="open", front_id=f"f{i}",
-                                           title=f"t{i}", agenda="a"))
-        if len(st.live_fronts()) != st.MAX_FRONTS:
-            return False
-        st2, _ = logs.state_from_dict(logs._state_to_dict(st, []))
-        return len(st2.fronts) == len(st.fronts) and st2.fronts[0].signs == st.fronts[0].signs
-    check("engine/fronts_slow_engine_paced_and_visible", fronts)
 
     def rumors_lifecycle():
         # Rumors: recorded as heard, explicitly not truth, resolved only by play.
@@ -2605,46 +4640,10 @@ def run_engine_tests() -> bool:
         return st2.trinkets[0].text.startswith("Come to the mill")
     check("engine/documents_read_and_persist", documents)
 
-    def consolidation_safety():
-        # Compaction only ever shrinks, keeps the recent past untouched, and a
-        # bad merge (too big, empty, unknown npc) changes nothing.
-        from game.schema import WorldFactItem
-        st = _make_state(has_npc=None)
-        for i in range(10):
-            st.world_facts.append(WorldFact(text=f"fact {i}", location=None, turn=i))
-        merged = [WorldFactItem(text="facts 0-4, folded", location=None)]
-        if st.apply_fact_consolidation(5, []) or \
-                st.apply_fact_consolidation(5, [WorldFactItem(text=f"x{i}") for i in range(5)]):
-            return False
-        if not st.apply_fact_consolidation(5, merged):
-            return False
-        if len(st.world_facts) != 6 or st.world_facts[0].text != "facts 0-4, folded" \
-                or st.world_facts[0].turn != 0 or st.world_facts[1].text != "fact 5":
-            return False
-        st.npcs["greta"] = NPCRecord(id="greta", name="Greta",
-                                     facts=[f"note {i}" for i in range(10)])
-        if st.apply_npc_consolidation("nobody", 4, ["x"]):
-            return False
-        if not st.apply_npc_consolidation("greta", 4, ["notes 0-3, folded"]):
-            return False
-        return st.npcs["greta"].facts[:2] == ["notes 0-3, folded", "note 4"]
-    check("engine/consolidation_only_shrinks", consolidation_safety)
-
     def prompt_bloat_caps():
-        # Late-game display caps: the data keeps everything; only what rides the
-        # prompt is bounded (arcs index, NPC card notes, roster, earned line).
-        from game.engine import ArcSummary as _Arc
+        # Late-game display caps keep current state bounded.
         from game.game_logic import _npc_card
         st = _make_state(has_npc=None)
-        st.arcs = [_Arc(title=f"Chapter {i}", text="body", turn_start=i, turn_end=i)
-                   for i in range(20)]
-        idx = st._arcs_index_string()
-        if "(8 older chapters, reachable by memory)" not in idx or "Chapter 7" in idx:
-            return False
-        rec = NPCRecord(id="g", name="G", facts=[f"n{i}" for i in range(15)])
-        card = _npc_card(rec)
-        if "(+5 older notes)" not in card or "n4" in card or "n14" not in card:
-            return False
         st.location = "the hub"
         for i in range(12):
             st.npcs[f"p{i}"] = NPCRecord(id=f"p{i}", name=f"P{i}", location="the hub",
@@ -2671,205 +4670,22 @@ def run_engine_tests() -> bool:
             return False
         ctx2 = build_retrieval_context(st, "I order a drink")
         return "UNSEEN CURRENTS" not in ctx2
-    check("director/front_truth_surfaces_when_probed", front_recall_bridge)
+    check("logic/front_truth_surfaces_when_probed", front_recall_bridge)
 
-    def flavor_slot():
-        # The ambient-flavor ration (owner's design rule: nothing scheduled -
-        # the model's returned state makes moments ELIGIBLE, engine dice +
-        # rarity weights pick whether and which). One note max, spare-slot only,
-        # cooldown enforced, pick recorded for anti-repetition.
-        try:
-            director.FLAVOR_CHANCE = 1.0
-            st = _make_state(has_npc=None)
-            st.session_turn = 20
-            st.weather = "grey drizzle"
-            plan = director.build_turn_plan(st, "I look around the yard", "survey")
-            flavor = [n for n in plan.notes if n.startswith("flavor:")]
-            if len(flavor) != 1 or not any(t == "flavor" for t, _, _, _ in plan.picks):
-                return False
-            # commit starts the cooldown; within it, no flavor however lucky
-            director.commit_plan(st, plan, StateChanges())
-            if st.last_flavor_turn != 20:
-                return False
-            st.session_turn = 22
-            plan2 = director.build_turn_plan(st, "I look around again", "survey")
-            if any(n.startswith("flavor:") for n in plan2.notes):
-                return False
-            # eligibility is environmental: an observance can only greet an
-            # arrival somewhere communal, never fire from a wilderness camp
-            st2 = _make_state(has_npc=None)
-            st2.session_turn = 30
-            st2.location_types[st2.location] = "wilderness"
-            st2.turns_in_location = 1
-            ok_wild = "observance" not in director._eligible_flavors(st2, "survey", "x")
-            st2.location_types[st2.location] = "harbor-town"
-            ok_town = "observance" in director._eligible_flavors(st2, "survey", "x")
-            return ok_wild and ok_town
-        finally:
-            director.FLAVOR_CHANCE = 0.0
-    check("director/flavor_slot_rationed_and_environmental", flavor_slot)
 
-    def npc_log_gate():
-        # An NPC's prose log grows only on turns that SAID something about them;
-        # standing in the scene no longer copies the paragraph into their file.
-        import tempfile
-        from game.schema import LLMResponse
-        with tempfile.TemporaryDirectory() as d:
-            old = logs.NPCS_DIR
-            logs.NPCS_DIR = d
-            try:
-                snap = {"session_turn": 5, "location": "the quay", "time_label": "noon"}
-                resp = LLMResponse(narrative="Greta nods along.", state_changes=StateChanges(
-                    npcs=[NPCUpdate(id="greta", name="Greta", present=True)]))
-                logs.process_response(resp, snap)   # name set -> first encounter written
-                resp2 = LLMResponse(narrative="The room talks on.", state_changes=StateChanges(
-                    npcs=[NPCUpdate(id="greta", present=True)]))
-                logs.process_response(resp2, snap)  # present only -> no append
-                resp3 = LLMResponse(narrative="Greta names a price.", state_changes=StateChanges(
-                    npcs=[NPCUpdate(id="greta", note="asked for nine silver", present=True)]))
-                logs.process_response(resp3, snap)  # a real note -> append
-                text = open(os.path.join(d, "greta.md"), encoding="utf-8").read()
-            finally:
-                logs.NPCS_DIR = old
-        return ("Greta nods along." in text and "Greta names a price." in text
-                and "The room talks on." not in text)
-    check("logs/npc_log_grows_on_meaningful_turns_only", npc_log_gate)
-
-    def last_seen_round_trip():
-        # The last-seen ledger updates itself every turn and survives a save.
+    def logging_flag_round_trip():
+        # A "logged save" persists its flag so reopening it resumes the trace; a
+        # pre-logging save loads with it off (grace, never a migration).
         st = _make_state(has_npc=None)
-        st.location = "Harrow Ferry"
-        st.apply_state_changes(StateChanges())
-        if st.location_last_seen.get("Harrow Ferry") != st.session_turn:
-            return False
+        st.logging_on = True
         st2, _ = logs.state_from_dict(logs._state_to_dict(st, []))
-        return st2.location_last_seen == st.location_last_seen
-    check("logs/location_last_seen_round_trip", last_seen_round_trip)
-
-    def seed_commit():
-        # Seeds ride conditionally and only burn their table entry when the
-        # response demonstrably used them (a new person / a new place).
-        st = _make_state(has_npc=None)
-        plan = director.build_turn_plan(st, "I push through the gate", "arrival")
-        if not any(t == "character" for t, _, _, _ in plan.picks):
-            return False
-        if not any(t == "place" for t, _, _, _ in plan.picks):
-            return False
-        # Response used neither: nothing is recorded.
-        director.commit_plan(st, plan, StateChanges())
-        if st.table_history:
-            return False
-        # Response registered a new person but no new place: character picks
-        # commit, place picks don't.
-        director.commit_plan(st, plan, StateChanges(
-            npcs=[NPCUpdate(id="gate-watchman", name="Hobb", present=True)]))
-        return (any(k.startswith("character/") for k in st.table_history)
-                and not any(k.startswith("place/") for k in st.table_history))
-    check("director/seed_commits_only_when_used", seed_commit)
-
-    def pacing_notes():
-        # Notes fire off the counters, never more than two, best-first; a fresh
-        # new face suppresses the character seed in favour of known-faces.
-        st = _make_state(has_npc=None)
-        st.smooth_turns = director.SMOOTH_TURNS_BEFORE_COMPLICATION
-        st.turns_in_location = 5
-        plan = director.build_turn_plan(st, "my old crew slips in behind me", "small")
-        # reality-check (authoring) + complication fill the two-note cap, so
-        # keep-it-moving (lower priority) must be cut this turn.
-        if ("REALITY CHECK" not in plan.injection
-                or "complication" not in plan.injection
-                or "KEEP IT MOVING" in plan.injection):
-            return False
-        st2 = _make_state(has_npc="Greta")
-        st2.turns_since_new_npc = 0  # someone new appeared just now
-        plan2 = director.build_turn_plan(st2, "I look for someone to talk to", "dialogue")
-        return ("already on the record" in plan2.injection
-                and not any(t == "character" for t, _, _, _ in plan2.picks))
-    check("director/pacing_notes_cap_and_faces", pacing_notes)
-
-    def thread_injection():
-        # An engaged thread injects ONLY the current step's guidance, with its
-        # exit condition; other steps' prose never rides.
-        st = _make_state(has_npc=None)
-        out = director.apply_manifest(st, "learning-a-skill")
-        plan = director.build_turn_plan(st, "I ask around for a teacher", "dialogue",
-                                        outcome=out)
-        inj = plan.injection
-        return ("ACTIVE THREAD" in inj and "find a teacher" in inj
-                and "step 1 of 4" in inj
-                and "This step is done when" in inj
-                and "No craft is owned" not in inj  # the-proof's guidance stays home
-                and not plan.picks)  # engaged turns skip the seeds
-    check("director/thread_injects_current_step_only", thread_injection)
-
-    def pacing_counters():
-        # The engine's own bookkeeping: each counter resets on its event and
-        # climbs otherwise. This is what makes pacing un-talkable-into.
-        st = _make_state(has_npc=None)
-        st.apply_state_changes(StateChanges())
-        if (st.turns_since_new_location, st.turns_since_new_npc,
-                st.turns_since_quest_activity, st.smooth_turns) != (1, 1, 1, 1):
-            return False
-        st.apply_state_changes(StateChanges(
-            location="Blackpier", location_is_new=True,
-            npcs=[NPCUpdate(id="pier-reeve", present=True)], hp_delta=-4))
-        if (st.turns_since_new_location, st.turns_since_new_npc, st.smooth_turns) != (0, 0, 0):
-            return False
-        st.apply_state_changes(StateChanges(
-            quest_added=Quest(id="q9", title="t", description="d")))
-        return (st.turns_since_quest_activity == 0
-                and st.turns_since_new_location == 1 and st.smooth_turns == 1)
-    check("engine/pacing_counters", pacing_counters)
-
-    def threads_line_and_display():
-        # Open threads surface as one line of engine state, and /threads shows
-        # the player where each stands in plain words.
-        st = _make_state(has_npc=None)
-        director.apply_manifest(st, "learning-a-skill",
-                                completed_stage_ids=["find-a-teacher"])
-        line_ok = "OPEN THREADS" in st.to_prompt_string() and \
-            "learning a skill" in st.to_prompt_string()
-        rows = director.describe_threads(st)
-        return line_ok and len(rows) == 1 and "strike a bargain" in rows[0] \
-            and "step 2 of 4" in rows[0]
-    check("director/threads_prompt_line_and_display", threads_line_and_display)
-
-    def template_core_aliases():
-        # The core pack answers to the model's own vocabulary across genres: an
-        # alias tag finds the blueprint, the aliases metadata line never rides
-        # the prompt, and EVERY setting gets blueprints now (core is the
-        # fallback, a per-setting pack the override).
-        tavern = load_template("locations", "tavern")
-        cantina = load_template("locations", "cantina", setting="cyberpunk sprawl")
-        return (tavern is not None and cantina == tavern
-                and "aliases:" not in tavern
-                and load_template("locations", "spaceport") is not None
-                and load_template("dialogue", "fixer", setting="neon future") is not None
-                and load_template("locations", "no_such_kind") is None)
-    check("engine/template_core_aliases", template_core_aliases)
-
-    def director_save_round_trip():
-        # Threads, table history, and counters survive a save; a pre-Director
-        # save loads with all of it defaulted (never a migration).
-        st = _make_state(has_npc=None)
-        director.apply_manifest(st, "learning-a-skill",
-                                completed_stage_ids=["find-a-teacher"])
-        st.table_history["character/wants"] = ["to be paid"]
-        st.smooth_turns, st.turns_in_location = 6, 4
-        st2, _ = logs.state_from_dict(logs._state_to_dict(st, []))
-        if not (st2.threads and st2.threads[0].procedure_id == "learning-a-skill"
-                and st2.threads[0].done_stages == ["find-a-teacher"]
-                and st2.table_history == st.table_history
-                and st2.smooth_turns == 6 and st2.turns_in_location == 4):
+        if st2.logging_on is not True:
             return False
         old = logs._state_to_dict(st, [])
-        for k in ("threads", "table_history", "smooth_turns", "turns_in_location",
-                  "turns_since_new_location", "turns_since_new_npc",
-                  "turns_since_quest_activity"):
-            old.pop(k, None)
+        old.pop("logging_on", None)
         st3, _ = logs.state_from_dict(old)
-        return st3.threads == [] and st3.table_history == {} and st3.smooth_turns == 0
-    check("logs/director_state_round_trip_and_grace", director_save_round_trip)
+        return st3.logging_on is False
+    check("logs/logging_flag_round_trip_and_grace", logging_flag_round_trip)
 
     # ── gap checks from the 2026-07-16 top-down coverage audit ────────────────
 
@@ -2881,19 +4697,6 @@ def run_engine_tests() -> bool:
         return once == "Row — halfway. Stop — now." and normalize_prose(once) == once
     check("logic/normalize_prose_spaces_dashes_idempotent", normalize_dashes)
 
-    # The two input-reactive nudge detectors: commissive grammar reads as a
-    # commitment, world-authoring wording trips the reality check, and plain
-    # action sentences trip neither (noisy detectors would spend the two-note
-    # pacing budget every turn).
-    def commitment_and_authoring():
-        from game.director import looks_like_commitment, looks_like_authoring
-        return (looks_like_commitment("I'll run the job at dusk")
-                and looks_like_commitment("you have a deal")
-                and not looks_like_commitment("I walk to the gate")
-                and looks_like_authoring("my old crew slips in behind me")
-                and looks_like_authoring("I summon the fire I always carry")
-                and not looks_like_authoring("I ask the innkeeper for directions"))
-    check("director/commitment_and_authoring_grammar", commitment_and_authoring)
 
     # Shared highlight spans: dynamic entities (the player, known places) claim
     # their characters ahead of static keyword groups, first-wins - so a name is
@@ -2917,10 +4720,9 @@ def run_engine_tests() -> bool:
     # appears on it (the standing keep-in-sync rule, made executable).
     def help_mentions_shipped_commands():
         from game.driver import COMMANDS_HELP
-        need = ("/inventory", "/hp", "/time", "/map", "/quests", "/threads",
-                "/rumors", "/read", "/people", "/chronicle", "/recap", "/find",
-                "/use", "/equip", "/save", "/undo", "/retry", "/sheet", "/load",
-                "/journal", "/settings", "/theme", "/help")
+        need = ("/inventory", "/hp", "/time", "/map", "/quests",
+                "/rumors", "/read", "/people", "/chronicle", "/use", "/equip",
+                "/save", "/sheet", "/load", "/settings", "/theme", "/help")
         return all(cmd in COMMANDS_HELP for cmd in need)
     check("docs/help_card_lists_shipped_commands", help_mentions_shipped_commands)
 
@@ -2949,7 +4751,8 @@ def run_eval():
     for tc in test_cases:
         try:
             response = call_llm(
-                client, system_prompt, tc.state, tc.hot_context, tc.player_input
+                client, system_prompt, tc.state, tc.player_input,
+                context=CampaignContext(transcript=tuple(tc.transcript)),
             )
         except Exception as e:
             print(f"  CRASH  {tc.name}: {e}")

@@ -1,3 +1,5 @@
+<!-- [TODO] Current-engine reference only. Do not wire into the target architecture. -->
+
 # a-journey
 order: sequence
 cues: expedition, set out for, journey to, trek to, voyage to, sail for, ride for, cross the, make the crossing, long road to, weeks of travel

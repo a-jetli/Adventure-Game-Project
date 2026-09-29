@@ -1,3 +1,5 @@
+<!-- [TODO] Current-engine reference only. Do not wire into the target architecture. -->
+
 # sensory
 
 > Registers to rotate so a lingering scene stops repainting itself in the same

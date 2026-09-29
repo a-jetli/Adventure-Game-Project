@@ -42,7 +42,7 @@ class GameUIProtocol(Protocol):
     def set_status(self, hp: int, max_hp: int, location: str, time_label: str,
                    weapon: str, armor: str) -> None: ...
 
-    # Active objectives for the sidebar journal card: list of (title, detail).
+    # Active objectives for the sidebar quest card: list of (title, detail).
     def set_quests(self, quests: list[tuple[str, str]]) -> None: ...
 
     # ── transcript output ──────────────────────────────────────────────────────
@@ -66,12 +66,9 @@ class GameUIProtocol(Protocol):
     def show_menu(self, title: str, options: list[tuple[str, str]], subtitle: str = "",
                   layout: str = "vertical", body: str = "") -> str: ...
 
-    # New-game creation form. `templates` are pre-parsed starter sheets
-    # [(label, sheet_dict)]; `resolve` turns an import path-or-paste into a sheet
-    # dict (or None). Returns {"setting": str, "sheet": dict} for a created or
-    # imported character, or None if the player backed out.
-    def show_new_game_form(self, templates: list[tuple[str, dict]],
-                           resolve) -> dict | None: ...
+    # Returns name, background, setting, tone, and notes, or None when cancelled.
+    def show_new_game_form(self) -> dict | None: ...
+    def read_api_key(self) -> str | None: ...
 
     # ── combat ─────────────────────────────────────────────────────────────────
     # The panel is DOCKED, not modal: the transcript must stay visible and

@@ -1,31 +1,31 @@
 import os
 import time
 import re
-import math
-from .schema import (ActionAdjudication, DirectorManifest, FactMerge, LLMResponse,
-                     WorldTick)
-from .engine import ArcSummary, EngineState, Front, NPCRecord, WorldFact
-from .logs import load_region, load_npc
-from .stats import CallRecord
-from .config import MODEL_NARRATIVE, MODEL_SUMMARY, reasoning_kwargs
-from . import director
+import json
+from .schema import (
+    ActionAdjudication, LLMResponse,
+)
+from .engine import EngineState, NPCRecord, DEFAULT_SETTING, DEFAULT_TONE
+from .stats import CallRecord, usage_counts
+from .config import MODEL_NARRATIVE, reasoning_kwargs
+from . import packet
 
 
-# ALL authored guidance lives in one tree at the project root: prompts/. The master
-# prompt and per-beat playbook at its top, the Director's files (procedures/, tables/,
-# pacing.md) beside them, and blueprint packs under prompts/blueprints/<pack>/ (core =
-# the genre-neutral fallback every setting gets; a setting slug overrides). Paths are
-# relative to the working directory (the game is launched from the project root).
+# Active writing guidance is the system prompt and per-beat playbook. Blueprints,
+# procedures, tables, and pacing files are retained references, not prompt inputs.
+# Paths are relative to the project root.
 PROMPTS_DIR = "prompts"
-TEMPLATES_DIR = os.path.join(PROMPTS_DIR, "blueprints")
 SYSTEM_PROMPT_PATH = os.path.join(PROMPTS_DIR, "system_prompt.md")
 PLAYBOOK_PATH = os.path.join(PROMPTS_DIR, "playbook.md")
+_RESPONSE_SCHEMA_TEXT = json.dumps(
+    LLMResponse.model_json_schema(), ensure_ascii=False, separators=(",", ":")
+)
 
 # Sent on the first turn to generate the opening scene. Lean on purpose: the
-# craft guidance now rides in the injected "opening" director's note, so this
+# craft guidance now rides in the injected "opening" beat guidance, so this
 # just kicks it off and points at the structural fields to set.
 SEED_INSTRUCTION = (
-    "Begin the game — write the opening scene per the director's note. Set "
+    "Begin the game. Write the opening scene using the beat guidance. Set "
     "location, location_is_new, location_type, and location_summary, and give the "
     "player any starting gear (inventory) and coin (coin_delta) their background "
     "implies — a deserter has little, a merchant's clerk has a purse."
@@ -37,10 +37,35 @@ def load_system_prompt() -> str:
         return f.read()
 
 
+def campaign_system_prompt(rules: str, player) -> str:
+    """Attach saved preferences to every narrator call, including the lookup pass."""
+    preferences = {
+        "setting": player.setting.strip() or DEFAULT_SETTING,
+        "tone": player.tone.strip() or DEFAULT_TONE,
+        "additional_notes": player.notes.strip(),
+    }
+    return rules + "\n\nCAMPAIGN PREFERENCES\n" + json.dumps(
+        preferences, ensure_ascii=False
+    )
+
+
 def load_situation(situation: str) -> str | None:
-    """Return the director's note for a beat from playbook.md (a set of `## <id>`
+    """Return the writing note for a beat from playbook.md (a set of `## <id>`
     sections). Read live each call so the file can be edited mid-play."""
-    return director.read_md_section(PLAYBOOK_PATH, situation)
+    if not situation or not os.path.exists(PLAYBOOK_PATH):
+        return None
+    target = situation.strip().lower()
+    body, capturing = [], False
+    with open(PLAYBOOK_PATH, "r", encoding="utf-8") as handle:
+        for line in handle:
+            if line.startswith("## "):
+                if capturing:
+                    break
+                capturing = line[3:].strip().lower() == target
+                continue
+            if capturing:
+                body.append(line.rstrip("\n"))
+    return "\n".join(body).strip() or None
 
 
 # Whole-word cues for classifying the player's beat, checked in priority order.
@@ -104,16 +129,15 @@ _BEAT_CUES = [
 
 
 # Precompiled once: matching runs every turn, so don't rebuild ~150 regexes each call.
-# (The commitment/authoring nudge regexes moved to game/director.py with the rest of
-# the pacing system; cue_pattern lives there too since procedures share it.)
 _BEAT_MATCHERS = [
-    (situation, [re.compile(director.cue_pattern(c)) for c in cues])
+    (situation, [re.compile(rf"\b{re.escape(c)}\b" if " " in c
+                           else rf"\b{re.escape(c)}(?:s|es|ed|ing|d)?\b") for c in cues])
     for situation, cues in _BEAT_CUES
 ]
 
 
 def classify_situation(player_input: str, state: EngineState, is_opening: bool = False) -> str:
-    """Pick the director's-note beat for this turn from the player's input."""
+    """Pick a writing beat from the player's input."""
     if is_opening:
         return "opening"
     text = player_input.lower().strip()
@@ -138,87 +162,26 @@ def classify_situation(player_input: str, state: EngineState, is_opening: bool =
 # Single hyphens in compound words (watch-house, work-worn) are left untouched.
 _DASH_BREAK = re.compile(r"\s*(?:—|–|--)\s*")
 
+# The narrative is plain prose, but the model occasionally emits markdown the TUI can't
+# render (it shows the raw syntax): a heading line ("## ASK AT THE SHED"), or **bold** /
+# *italic* markers. Strip the SYNTAX, keep the words. Leading heading markers only; paired
+# emphasis markers wrapping non-space text (so a lone "*" or a hyphen-bullet is untouched).
+_MD_HEADING = re.compile(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+")
+_MD_EMPHASIS = re.compile(r"(\*{1,2}|_{1,2})(\S.*?\S|\S)\1")
+
 
 def normalize_prose(text: str) -> str:
-    """Tidy up the model's text for display: put spaces around dashes used as
-    clause breaks, and squeeze any double spaces that creates back down to one.
-    Running it twice on the same text changes nothing the second time."""
+    """Tidy up the model's text for display: strip stray markdown syntax (headings,
+    bold/italic markers) so it never shows raw, put spaces around dashes used as clause
+    breaks, and squeeze any double spaces back down to one. Running it twice on the same
+    text changes nothing the second time."""
     if not text:
         return text
+    text = _MD_HEADING.sub("", text)
+    text = _MD_EMPHASIS.sub(r"\2", text)
     text = _DASH_BREAK.sub(" — ", text)
     text = re.sub(r"[ \t]{2,}", " ", text)
     return text
-
-
-def _setting_pack(setting: str) -> str:
-    """Which templates/<pack>/ folder a setting draws blueprints from. A named
-    setting uses its own pack when one has been authored (templates/<slug>/);
-    everything else - the default fantasy included - uses the genre-agnostic
-    `core` pack, whose blueprints are written as functions (a gathering place,
-    a stronghold, the depths) that any world can skin. Every setting gets
-    blueprints now; a per-setting pack is an override, not a requirement."""
-    s = (setting or "").strip().lower()
-    slug = re.sub(r"[^a-z0-9]+", "_", s).strip("_")
-    if slug and os.path.isdir(os.path.join(TEMPLATES_DIR, slug)):
-        return slug
-    return "core"
-
-
-# The `aliases:` header line in a blueprint - metadata for matching, never injected.
-_ALIAS_LINE = re.compile(r"^aliases:\s*(.*)$", re.IGNORECASE)
-
-
-def _template_slug(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "_", (text or "").lower()).strip("_")
-
-
-def _alias_match(directory: str, key_slug: str) -> str | None:
-    """Find the blueprint whose `aliases:` header claims this tag. The model
-    tags a place in the SETTING's own vocabulary ("cantina", "noodle-bar",
-    "spaceport"), so exact filenames can't cover it; each core blueprint lists
-    the tags it answers to in its first few lines."""
-    if not os.path.isdir(directory):
-        return None
-    for fname in sorted(os.listdir(directory)):
-        if not fname.endswith(".md"):
-            continue
-        path = os.path.join(directory, fname)
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                for _ in range(4):  # the aliases line sits in the header
-                    line = f.readline()
-                    if not line:
-                        break
-                    m = _ALIAS_LINE.match(line.strip())
-                    if m:
-                        if key_slug in {_template_slug(a) for a in m.group(1).split(",")}:
-                            return path
-                        break
-        except OSError:
-            continue
-    return None
-
-
-def load_template(category: str, key: str, setting: str = "") -> str | None:
-    """Read an editable blueprint at templates/<pack>/<category>/, matching the
-    key against filenames first and then against each file's `aliases:` line.
-    Returns None when nothing matches, so injection is always optional. The
-    aliases line itself is stripped - it's matching metadata, not guidance."""
-    if not key:
-        return None
-    pack = _setting_pack(setting)
-    key_slug = _template_slug(key)
-    if not key_slug:
-        return None
-    directory = os.path.join(TEMPLATES_DIR, pack, category)
-    path = os.path.join(directory, key_slug + ".md")
-    if not os.path.exists(path):
-        path = _alias_match(directory, key_slug)
-    if not path:
-        return None
-    with open(path, "r", encoding="utf-8") as f:
-        lines = [l for l in f.read().splitlines() if not _ALIAS_LINE.match(l.strip())]
-    return "\n".join(lines).strip() or None
 
 
 def _named_npc_ids(player_input: str, npcs: dict[str, NPCRecord]) -> list[str]:
@@ -249,12 +212,6 @@ def _npc_card(rec: NPCRecord, npcs: dict[str, NPCRecord] | None = None) -> str:
         lines.append(f"  voice: {rec.voice}")
     if rec.temperament:
         lines.append(f"  temperament: {rec.temperament}")
-    if rec.facts:
-        # Display cap only - the record keeps everything; recall can still surface an
-        # old note by reference, and the consolidation pass merges long ledgers.
-        shown = rec.facts[-10:]
-        older = f"(+{len(rec.facts) - len(shown)} older notes) " if len(rec.facts) > 10 else ""
-        lines.append(f"  known: {older}{'; '.join(shown)}")
     # Ties, both directions, so the card carries the person's whole web without
     # the model having to hold every other card at once.
     if npcs:
@@ -303,180 +260,9 @@ def _content_tokens(text: str) -> list[str]:
             if len(t) >= 3 and t not in _RECALL_STOPWORDS]
 
 
-def recall_memories(state: EngineState, player_input: str,
-                    exclude_texts: set[str] | None = None, k: int = 4) -> list[str]:
-    """Look up the few past notes most relevant to what the player just mentioned,
-    so a detail from many turns ago comes back into the prompt instead of being
-    quietly contradicted. Plain Python, no extra model call.
-
-    It only searches what's already in memory (no reading files off disk): journal
-    chapters, world facts, and the facts on each NPC. It scores each note by how
-    many distinctive words it shares with the player's input, and returns the top
-    few as ready-to-show lines, newest first among ties. This catches a detail the
-    player names, not a detail they only hint at in different words."""
-    exclude_texts = exclude_texts or set()
-    query = set(_content_tokens(player_input))
-    if not query:
-        return []
-
-    # Build a (label, text, word-set) entry for every past note we could recall.
-    notes: list[tuple[str, str, set[str]]] = []
-    for ch in state.journal:
-        body = f"{ch.get('title', '')}. {ch.get('text', '')}".strip()
-        notes.append((f"journal, turn {ch.get('turn', '?')}", body, set(_content_tokens(body))))
-    for f in state.world_facts:
-        if f.text in exclude_texts:
-            continue  # already shown word-for-word in the WORLD FACTS block
-        label = "fact" + (f" ({f.location})" if f.location else "")
-        # Index the place's name too, so naming a location recalls what happened there.
-        notes.append((label, f.text,
-                      set(_content_tokens(f"{f.text} {f.location or ''}"))))
-    for rec in state.npcs.values():
-        for fact in rec.facts:
-            body = f"{rec.label}: {fact}"
-            notes.append((f"about {rec.label}", body, set(_content_tokens(body))))
-        for t in rec.ties:
-            other = state.npcs.get(t["other_id"])
-            body = (f"{rec.label} — {t['word']} of {other.label if other else t['other_id']}"
-                    + (f": {t['note']}" if t.get("note") else ""))
-            notes.append((f"about {rec.label}", body, set(_content_tokens(body))))
-    # Settled rumors are memory too ("wasn't there talk about the ferry?"); open
-    # ones already ride retrieval whole, so only the settled need recalling.
-    for r in state.rumors:
-        if r.status != "open":
-            body = f"talk that proved {r.status}: {r.text}" + (f" ({r.note})" if r.note else "")
-            notes.append(("old talk", body, set(_content_tokens(body))))
-    # Sealed arcs are the deep past. Index them a PARAGRAPH at a time rather than
-    # whole: a matched chapter then returns just the relevant passage (bounded, and
-    # actually about what was asked) instead of dumping a whole chapter into the prompt.
-    for arc in state.arcs:
-        for para in (p.strip() for p in (arc.text or "").split("\n")):
-            if len(para) < 40:
-                continue  # skip stray fragments/headings
-            notes.append((f"chapter “{arc.title}”, turns {arc.turn_start}-{arc.turn_end}",
-                          para, set(_content_tokens(para))))
-
-    if not notes:
-        return []
-
-    # Count how many notes each word shows up in. A shared word only helps a match
-    # if it's distinctive (in no more than ~60% of notes), so a word that's
-    # everywhere can't pad the results; rarer shared words count for more (that's
-    # what the log below does — fewer notes containing a word means a bigger number).
-    total = len(notes)
-    word_counts: dict[str, int] = {}
-    for _, _, words in notes:
-        for w in words:
-            word_counts[w] = word_counts.get(w, 0) + 1
-    common_word_cutoff = max(1, int(0.6 * total))
-
-    scored = []
-    for idx, (label, body, words) in enumerate(notes):
-        shared = query & words
-        score = sum(math.log((total + 1) / word_counts[w]) for w in shared
-                    if word_counts[w] <= common_word_cutoff)
-        if score > 0:
-            scored.append((score, idx, label, body))
-    if not scored:
-        return []
-
-    # Best match first; if two tie, the newer note wins (it was added later).
-    scored.sort(key=lambda s: (s[0], s[1]), reverse=True)
-    out = []
-    for _, _, label, body in scored[:k]:
-        snippet = body if len(body) <= 240 else body[:237].rstrip() + "…"
-        out.append(f"- [{label}] {snippet}")
-    return out
-
-
-def _trim_log(text: str, keep_recent: int = 2) -> str:
-    """Cap a region/NPC markdown log for prompt injection: keep the header, the
-    first section (Discovery / First Encounter), and the last few visit sections,
-    with a marker for what's skipped. The file on disk stays complete — this only
-    bounds what each turn's prompt carries, so a much-visited place can't flood it."""
-    parts = text.split("\n## ")
-    if len(parts) <= 2 + keep_recent:
-        return text
-    omitted = len(parts) - 2 - keep_recent
-    return ("\n## ".join(parts[:2])
-            + f"\n\n(… {omitted} earlier entr{'y' if omitted == 1 else 'ies'} omitted …)"
-            + "\n\n## " + "\n## ".join(parts[-keep_recent:]))
-
-
-def format_search(state: EngineState, term: str,
-                  hot_context: list[str] | None = None) -> str:
-    """/find — plain substring search across everything the game remembers: the
-    recent turns (when the caller passes them), journal chapters, world facts,
-    people, quests, and the synopsis. Recent hits come first — if the word is
-    still on screen, that's the answer the player wants."""
-    t = term.strip().lower()
-    if not t:
-        return "Find\nUsage: /find <name or phrase>"
-
-    def clip(text: str) -> str:
-        text = " ".join(text.split())
-        if len(text) <= 160:
-            return text
-        i = text.lower().find(t)
-        start = max(0, i - 60) if i >= 0 else 0
-        return ("…" if start else "") + text[start:start + 160].rstrip() + "…"
-
-    hits = []
-    for line in reversed(hot_context[-12:] if hot_context else []):
-        if t in line.lower():
-            hits.append(f"[recent] {clip(line)}")
-    for ch in state.journal:
-        body = f"{ch.get('title', '')} — {ch.get('text', '')}"
-        if t in body.lower():
-            hits.append(f"[journal] {clip(body)}")
-    for f in state.world_facts:
-        if t in f.text.lower() or (f.location and t in f.location.lower()):
-            where = f" ({f.location})" if f.location else ""
-            hits.append(f"[fact]{where} {clip(f.text)}")
-    for rec in state.npcs.values():
-        blob = " ".join([rec.label, rec.role or "", rec.location or ""] + rec.facts)
-        if t in blob.lower():
-            latest = f" — {rec.facts[-1]}" if rec.facts else ""
-            hits.append(f"[person] {rec.label}"
-                        + (f", at {rec.location}" if rec.location else "") + clip(latest))
-    for q in state.quests:
-        blob = " ".join([q.title, q.description] + q.stages)
-        if t in blob.lower():
-            hits.append(f"[quest, {q.status}] {q.title} — {clip(q.stages[-1] if q.stages else q.description)}")
-    for r in state.rumors:
-        if t in r.text.lower() or t in r.source.lower() or t in r.note.lower():
-            tag = "rumor" if r.status == "open" else f"rumor, proved {r.status}"
-            hits.append(f"[{tag}] {clip(r.text)}")
-    for tk in state.trinkets:
-        if tk.text and (t in tk.text.lower() or t in tk.name.lower()):
-            hits.append(f"[document: {tk.name}] {clip(tk.text)}")
-    for sentence in (state.synopsis or "").split(". "):
-        if t in sentence.lower():
-            hits.append(f"[story] {clip(sentence)}")
-    # Sealed chapters — the deep past stays findable, which is the whole point of
-    # filing it instead of crushing it.
-    for arc in state.arcs:
-        for sentence in (arc.text or "").replace("\n", " ").split(". "):
-            if t in sentence.lower():
-                hits.append(f"[chapter: {arc.title}] {clip(sentence)}")
-
-    if not hits:
-        return f"Find — '{term}'\nNothing recorded mentions that."
-    shown = hits[:10]
-    more = f"\n(and {len(hits) - 10} more)" if len(hits) > 10 else ""
-    return f"Find — '{term}'\n" + "\n".join(f"- {h}" for h in shown) + more
-
-
 def build_retrieval_context(state: EngineState, player_input: str) -> str:
-    """Assemble everything relevant for this turn: the current region log, the
-    roster of NPCs present here, deep cards for any NPC in focus or named,
-    world facts in scope, and the matching location/dialogue blueprints."""
+    """Assemble deterministic current context from authoritative engine state."""
     blocks = []
-
-    if state.location and state.location != "unknown":
-        region_log = load_region(state.location)
-        if region_log:
-            blocks.append(f"REGION LOG — {state.location}:\n{_trim_log(region_log)}")
 
     # Established geography out of here — keep layout consistent on return.
     conns = state.connections_from(state.location)
@@ -495,8 +281,7 @@ def build_retrieval_context(state: EngineState, player_input: str) -> str:
         lines = []
         for rec in roster:
             temper = f"; {rec.temperament}" if rec.temperament else ""
-            latest = f"; {rec.facts[-1]}" if rec.facts else ""
-            lines.append(f"- {rec.label} (id: {rec.id}) [{rec.role or 'unknown role'}] (disposition {rec.disposition}{temper}{latest})")
+            lines.append(f"- {rec.label} (id: {rec.id}) [{rec.role or 'unknown role'}] (disposition {rec.disposition}{temper})")
         if omitted_here:
             lines.append(f"- (and {omitted_here} others about, in /people)")
         blocks.append("PEOPLE HERE (present at this location):\n" + "\n".join(lines))
@@ -508,17 +293,11 @@ def build_retrieval_context(state: EngineState, player_input: str) -> str:
     for npc_id in _named_npc_ids(player_input, state.npcs):
         if npc_id not in deep_ids:
             deep_ids.append(npc_id)
-    roles = []
     for npc_id in deep_ids:
         rec = state.npcs.get(npc_id)
         if not rec:
             continue
-        if rec.role and rec.role not in roles:
-            roles.append(rec.role)
         card = _npc_card(rec, state.npcs)
-        prose = load_npc(npc_id)
-        if prose:
-            card += f"\n  history:\n{_trim_log(prose)}"
         blocks.append(f"NPC CARD — {rec.label}:\n{card}")
 
     # Rumors in the air: talk, explicitly not truth. The narrator holds the line
@@ -532,11 +311,6 @@ def build_retrieval_context(state: EngineState, player_input: str) -> str:
             "decide a rumor's truth only when play genuinely tests it, consistent with "
             "everything established, and set rumor_resolved that turn):\n"
             + "\n".join(lines))
-
-    facts = state.relevant_world_facts(state.location)
-    if facts:
-        lines = [f"- {f.text}" + (f" ({f.location})" if f.location else "") for f in facts]
-        blocks.append("WORLD FACTS (true here / globally — never contradict):\n" + "\n".join(lines))
 
     # Fronts whose signs the player's words are touching: the hidden truth behind
     # a butterfly effect, so a player who noticed the pattern gets a COHERENT
@@ -558,28 +332,7 @@ def build_retrieval_context(state: EngineState, player_input: str) -> str:
             "would genuinely uncover, and never name it as a system):\n"
             + "\n".join(front_lines))
 
-    # Pull the handful of past notes most relevant to what the player just
-    # mentioned, so old details come back into the prompt. Skip any world fact
-    # already shown in the block above so it isn't listed twice.
-    recalled = recall_memories(state, player_input, exclude_texts={f.text for f in facts})
-    if recalled:
-        blocks.append("RELEVANT MEMORIES (recalled by reference — ground truth, may be old):\n"
-                      + "\n".join(recalled))
-
-    # Editable blueprints, injected by tag. The engine only knows a location's
-    # type and an NPC's role from a previous turn, so first arrivals/meetings
-    # fall back to the prompt's baseline guidance.
-    setting = state.player.setting
-    loc_type = state.location_types.get(state.location)
-    loc_tmpl = load_template("locations", loc_type, setting) if loc_type else None
-    if loc_tmpl:
-        blocks.append(f"LOCATION BLUEPRINT ({loc_type}) — follow this when describing the place:\n{loc_tmpl}")
-    for role in roles:
-        dlg_tmpl = load_template("dialogue", role, setting)
-        if dlg_tmpl:
-            blocks.append(f"DIALOGUE BLUEPRINT ({role}) — follow this in their dialogue:\n{dlg_tmpl}")
-
-    return "\n\n".join(blocks) if blocks else "No prior logs retrieved."
+    return "\n\n".join(blocks) if blocks else "No additional current context."
 
 
 # Special marker value handed back for a /use of a story-only item: the main loop
@@ -588,7 +341,7 @@ def build_retrieval_context(state: EngineState, player_input: str) -> str:
 PLAY_AS_ACTION = object()
 
 
-def handle_local_command(cmd: str, state: EngineState):
+def handle_local_command(cmd: str, state: EngineState, store=None):
     """Resolve a slash command (leading '/' already stripped) to a read-out string.
     Commands are matched EXACTLY on their first word — there's no fuzzy intent
     detection, because the slash makes intent explicit and avoids false positives
@@ -626,17 +379,16 @@ def handle_local_command(cmd: str, state: EngineState):
     if word in ("quests", "quest", "questlog"):
         return format_quest_log(state)
     if word in ("people", "who", "npcs"):
-        return format_npc_directory(state)
+        identities = ({rec.id: store.resolve_alias(rec.id, kind="person")
+                       or store.resolve_alias(rec.name, kind="person")
+                       for rec in state.npcs.values()} if store else {})
+        return format_npc_directory(state, store.known_facts() if store else (), identities)
     if word in ("chronicle", "world", "facts", "history"):
-        return format_world_chronicle(state)
+        return format_world_chronicle(store.known_facts() if store else ())
     if word in ("rumors", "rumor", "talk"):
         return format_rumors(state)
     if word == "read":
         return format_read(state, cmd[len("read"):].strip())
-    if word in ("recap", "story", "synopsis"):
-        return "Story so far\n" + (state.synopsis.strip() or
-                                   "It's early yet — not much has happened to recount.")
-
     if word == "equip":
         item_name = cmd[len("equip"):].strip().lower()
         for w in state.weapons:
@@ -740,7 +492,7 @@ def _disposition_word(score: int) -> str:
     return "loyal"
 
 
-def format_npc_directory(state: EngineState) -> str:
+def format_npc_directory(state: EngineState, known_facts=(), identities=None) -> str:
     """The people the player has met: who, where, how they stand, what's known."""
     if not state.npcs:
         return "People\nYou haven't met anyone worth remembering yet."
@@ -750,8 +502,10 @@ def format_npc_directory(state: EngineState) -> str:
         role = f", {rec.role}" if rec.role else ""
         where = f" — at {rec.location}" if rec.location else ""
         lines.append(f"  {rec.label} ({_disposition_word(rec.disposition)}{temper}{role}){where}")
-        if rec.facts:
-            lines.append(f"      {rec.facts[-1]}")
+        notes = [f for f in known_facts if f["subject_id"] == (identities or {}).get(rec.id)]
+        if notes:
+            fact = notes[0]
+            lines.append("      " + fact["text"] + (" [disputed]" if fact["status"] == "disputed" else ""))
     return "\n".join(lines)
 
 
@@ -807,34 +561,21 @@ def format_read(state: EngineState, target: str) -> str:
     return f"{match.name}\n{match.text}"
 
 
-def format_world_chronicle(state: EngineState) -> str:
-    """The durable consequences the player has left on the world."""
-    if not state.world_facts:
-        return "Chronicle\nThe world is much as you found it. Nothing of note has changed by your hand."
-    by_place: dict[str, list[str]] = {}
-    global_facts: list[str] = []
-    for f in state.world_facts:
-        if f.location:
-            by_place.setdefault(f.location, []).append(f.text)
-        else:
-            global_facts.append(f.text)
-    lines = ["Chronicle — what's changed"]
-    if global_facts:
-        lines.append("Across the world:")
-        for t in global_facts:
-            lines.append(f"  - {t}")
-    for place, facts in by_place.items():
-        lines.append(f"{place}:")
-        for t in facts:
-            lines.append(f"  - {t}")
+def format_world_chronicle(known_facts=()) -> str:
+    """Player-visible facts only. Hidden and hinted records never enter this view."""
+    if not known_facts:
+        return "Chronicle\nNo known facts recorded yet."
+    lines = ["Chronicle"]
+    for fact in known_facts:
+        status = " [disputed]" if fact["status"] == "disputed" else ""
+        lines.append(f"- {fact['subject_name']}: {fact['text']}{status}")
     return "\n".join(lines)
 
 
 def _stream_completion(client, request_kwargs, on_delta):
     """Run a Structured-Outputs request in streaming mode, pushing the growing
-    `narrative` field to on_delta as it generates, and return the final parsed
-    completion (same object .parse would return). `event.parsed` is the partial
-    parsed object; narrative is field #1 so it fills in first."""
+    `narrative` field only after the leading mode says `narrate`, then return the
+    final parsed completion."""
     emitted = 0
     # include_usage makes the API emit a final usage chunk, so get_final_completion
     # carries token counts (otherwise streamed turns would record 0 and gut stats).
@@ -845,102 +586,172 @@ def _stream_completion(client, request_kwargs, on_delta):
             parsed = event.parsed
             narrative = None
             if isinstance(parsed, dict):
-                narrative = parsed.get("narrative")
+                if parsed.get("mode") == "narrate":
+                    narrative = parsed.get("narrative")
             elif parsed is not None:
-                narrative = getattr(parsed, "narrative", None)
+                if getattr(parsed, "mode", None) == "narrate":
+                    narrative = getattr(parsed, "narrative", None)
             if isinstance(narrative, str) and len(narrative) > emitted:
                 on_delta(narrative[emitted:])
                 emitted = len(narrative)
         return stream.get_final_completion()
 
 
-def call_llm(client, system_prompt, state, hot_context, player_input, model=MODEL_NARRATIVE,
-             session_stats=None, force_situation: str | None = None, on_delta=None,
-             director_plan: "director.TurnPlan | None" = None) -> LLMResponse:
-    context_block = "\n".join(hot_context) if hot_context else "No prior context."
-    retrieved_block = build_retrieval_context(state, player_input)
-    synopsis_block = state.synopsis.strip() if state.synopsis else "Nothing yet — this is early in the story."
+def build_prompt_sections(state, player_input, situation, context=None,
+                          transcript=(), allow_context_request=True,
+                          note_block: str = "",
+                          prioritize_retrieved: bool = False) -> list[packet.SectionSpec]:
+    """Lay out one narrator prompt in the target order.
 
-    # Put the director's note for this beat right before the player's input. The
-    # model pays most attention to the last thing it reads, so the guidance lands
-    # better here than buried up in a long system prompt. force_situation lets the
-    # engine set the beat directly (e.g. a defeat aftermath) instead of guessing it
-    # from the player's words.
-    situation = force_situation or classify_situation(
-        player_input, state, is_opening=(player_input == SEED_INSTRUCTION))
+    Stable rules come first (they live in the system message), then the slowly
+    changing campaign index, then the recent transcript, then current state, and
+    the player's own words last. Current state sits AFTER the transcript on
+    purpose: it changes every turn, and putting it earlier would invalidate the
+    reusable prompt prefix each time.
+    """
+    index_blocks = tuple(context.index) if context else ()
+    transcript_blocks = tuple(context.transcript) if context else tuple(transcript)
+    world_blocks = tuple(context.world) if context else ()
+    retrieved = context.retrieved if context else ""
+
+    memory_instruction = (
+        "Choose mode `request_memory` whenever a missing established detail could "
+        "change this turn. Request readily rather than guessing, omitting a relevant "
+        "callback, or steering around the gap to finish immediately. No lookup is "
+        "needed for supplied facts or new details you are free to invent. "
+        "Use the exact entity, event, or arc IDs shown "
+        "above before using short search queries. Leave narrative empty and make no "
+        "state changes. Request source excerpts only for exact wording, uncertain "
+        "chronology, or when a summary appears insufficient. Otherwise choose mode "
+        "`narrate`, set context_request to null, and answer normally."
+        if allow_context_request else
+        "This is the final pass. Choose mode `narrate`, use the retrieved memory "
+        "above, and set context_request to null."
+    )
+    closing = f"""Write a {situation} beat in the saved campaign setting and tone.
+Follow the campaign notes without quoting them. Use beat guidance where it fits;
+the player's style and length preferences take precedence over its examples.
+Leave the player's decisions to them."""
+
+    return [
+        packet.SectionSpec(
+            name="index",
+            title="CAMPAIGN INDEX — what older memory exists and how to ask for it:",
+            budget=packet.INDEX_BUDGET,
+            blocks=index_blocks,
+            empty_text="Nothing has been summarized yet; every turn so far is below.",
+        ),
+        packet.SectionSpec(
+            name="transcript",
+            title="RECENT TURNS — the source record, oldest first:",
+            budget=packet.TRANSCRIPT_BUDGET,
+            blocks=transcript_blocks,
+            drop="head",   # the oldest turn leaves the prompt first
+            empty_text="No completed turns yet.",
+        ),
+        packet.SectionSpec(
+            name="state",
+            budget=packet.STATE_BUDGET,
+            blocks=(
+                f"ENGINE STATE:\n{state.to_prompt_string()}",
+                f"CURRENT CONTEXT:\n{build_retrieval_context(state, player_input)}",
+                *world_blocks,
+            ),
+            pinned=(0,),   # deterministic engine state always ships
+        ),
+        packet.SectionSpec(
+            name="memory",
+            title="RETRIEVED MEMORY:",
+            budget=packet.MEMORY_BUDGET,
+            blocks=(retrieved,),
+            pinned=(0,) if retrieved and prioritize_retrieved else (),
+            empty_text="No stored memory was requested.",
+        ),
+        packet.SectionSpec(
+            name="input",
+            budget=packet.INPUT_BUDGET,
+            blocks=(
+                note_block,
+                f"MEMORY RULE:\n{memory_instruction}",
+                f"PLAYER INPUT:\n{player_input}",
+                closing,
+            ),
+            drop="head",       # beat guidance goes before the memory rule
+            pinned=(2, 3),     # never drop the player's words or the closing note
+        ),
+    ]
+
+
+def build_beat_guidance(state, player_input, situation) -> str:
+    """The per-beat writing note, plus anything the engine owes this turn.
+
+    Sits immediately before the player's input because the model attends hardest
+    to what it reads last. Procedures, random tables, and pacing counters are
+    deliberately not part of this: the target architecture does not load them.
+    """
     note = load_situation(situation)
-    note_block = f"\nDIRECTOR'S NOTE ({situation} beat):\n{note}\n" if note else ""
+    blocks = [f"BEAT GUIDANCE ({situation}):\n{note}"] if note else []
     # The beat is classified before the response, so we can't yet know whether a
     # move lands somewhere new. Attach the arrival note to movement/travel beats so
     # the model has the depth to paint a first arrival when the move opens onto one.
     if situation in ("movement", "travel"):
         arrival_note = load_situation("arrival")
         if arrival_note:
-            note_block += ("\nIF THIS MOVE OPENS ONTO SOMEWHERE NEW, run it as an arrival "
-                           f"instead of a quick move:\n{arrival_note}\n")
-    # The Director's contribution: the engaged thread's current step, conditional
-    # table seeds for this beat, and at most two pacing notes (see game/director.py).
-    # Callers that ran the manifest pass hand a plan in; everyone else (the eval
-    # suite, defeat/aftermath beats) gets one built here — it's pure Python, and it
-    # carries the commitment/reality-check/keep-it-moving nudges that used to be
-    # inlined right in this function.
-    if director_plan is None:
-        director_plan = director.build_turn_plan(state, player_input, situation)
-    if director_plan.injection:
-        note_block += f"\n{director_plan.injection}\n"
+            blocks.append("IF THIS MOVE OPENS ONTO SOMEWHERE NEW, run it as an arrival "
+                          f"instead of a quick move:\n{arrival_note}")
     # The engine has decided the player earned something permanent (it counts the
     # milestones so this can't be talked into existence); the narrator's only job is
-    # to NAME it from what they've actually been doing. Landed here, where attention
-    # is highest, because a small model otherwise ignores the schema field.
+    # to NAME it from what they've actually been doing.
     if state.pending_advancement == "deed":
-        note_block += (
-            "\nEARNED SOMETHING: their deeds have added up to a lasting change. Set "
+        blocks.append(
+            "EARNED SOMETHING: their deeds have added up to a lasting change. Set "
             "`advancement` this turn — kind 'skill' for something they've genuinely "
             "gotten better at, or 'reputation' for how people have started to know "
             "them. Draw it from what THIS player has actually been doing, not a "
             "generic perk; keep the name short and concrete ('Steady hands', 'Known "
             "on the docks'). Let it show in the prose — a beat where it lands — "
-            "without announcing it as a reward or naming any game mechanic.\n")
+            "without announcing it as a reward or naming any game mechanic.")
     elif state.pending_advancement == "wound":
-        note_block += (
-            "\nIT COST THEM: they were beaten and lived. Set `advancement` this turn "
+        blocks.append(
+            "IT COST THEM: they were beaten and lived. Set `advancement` this turn "
             "with kind 'mark' — a lasting scar, ache, limp, or fear they carry out of "
             "it. Short and concrete ('Wary of deep water', 'A shoulder that aches in "
             "cold'). Work it into the prose as something they notice, never as a "
-            "reward or a stat.\n")
-    tone = state.player.tone.strip() if state.player.tone else "the character's own plain, honest voice"
+            "reward or a stat.")
+    return "\n\n".join(blocks)
 
-    # This closing line is the very last thing the model reads before it writes, so
-    # it gets the most attention. We use it to remind the model of the two things a
-    # small model most often slips on — the beat and the voice. The shape of the
-    # reply is handled by Structured Outputs, so it doesn't need restating here.
-    user_message = f"""ENGINE STATE:
-{state.to_prompt_string()}
 
-STORY SO FAR:
-{synopsis_block}
+def call_llm(client, system_prompt, state, player_input, model=MODEL_NARRATIVE,
+             session_stats=None, force_situation: str | None = None, on_delta=None,
+             context=None, transcript=(),
+             allow_context_request: bool = True,
+             prioritize_retrieved: bool = False) -> LLMResponse:
+    # force_situation lets the engine set the beat directly (e.g. a defeat
+    # aftermath) instead of guessing it from the player's words.
+    situation = force_situation or classify_situation(
+        player_input, state, is_opening=(player_input == SEED_INSTRUCTION))
+    system_prompt = campaign_system_prompt(system_prompt, state.player)
+    prompt = packet.build_context_packet(
+        system_prompt,
+        build_prompt_sections(
+            state, player_input, situation,
+            context=context, transcript=transcript,
+            allow_context_request=allow_context_request,
+            note_block=build_beat_guidance(state, player_input, situation),
+            prioritize_retrieved=prioritize_retrieved,
+        ),
+        system_overhead=_RESPONSE_SCHEMA_TEXT,
+        reclaim_order=(packet.REQUEST_RECLAIM_ORDER if prioritize_retrieved
+                       else packet.RECLAIM_ORDER),
+    )
+    user_message = prompt.user_message()
 
-RETRIEVED LOGS:
-{retrieved_block}
-
-RECENT CONTEXT:
-{context_block}
-{note_block}
-PLAYER INPUT:
-{player_input}
-
-Now write your reply as a {situation} beat, told in this voice — {tone} — without ever
-naming, quoting, or restating that instruction; just narrate in it. Give it
-the room the director's note allows — full and layered for a descriptive moment,
-brisk for a small one; no padding either way. Don't reach for a clever line, and
-don't reuse an image or phrase you've already leaned on this scene. Vary your
-rhythm and your endings — not every beat needs an ominous image or a portentous
-closer; let some land plain and stop."""
-
-    t_start = time.time()
+    t_start = time.perf_counter()
+    first_narrative_ms = None
     failure_type = None
     input_tokens = 0
     output_tokens = 0
+    cached_input_tokens = 0
     result = None
 
     request_kwargs = dict(
@@ -954,256 +765,54 @@ closer; let some land plain and stop."""
         **reasoning_kwargs(),
     )
 
+    def log(success: bool, failure: str | None) -> None:
+        if session_stats is None:
+            return
+        session_stats.record(CallRecord(
+            turn=state.session_turn, player_input=player_input[:120],
+            success=success, failure_type=failure,
+            retry_succeeded=False, input_tokens=input_tokens,
+            output_tokens=output_tokens, latency_ms=(time.perf_counter() - t_start) * 1000,
+            model=model, cached_input_tokens=cached_input_tokens,
+            estimated_input_tokens=prompt.total_tokens,
+            prompt_sections=prompt.report(),
+            stream_requested=on_delta is not None,
+            first_narrative_ms=first_narrative_ms,
+        ))
+
+    def relay(delta):
+        nonlocal first_narrative_ms
+        if delta and first_narrative_ms is None:
+            first_narrative_ms = (time.perf_counter() - t_start) * 1000
+        on_delta(delta)
+
     try:
         # Structured Outputs: the API constrains generation to the LLMResponse
-        # schema, so the result is guaranteed valid — no prose JSON-policing and no
-        # parse/retry. A small model spends its budget on the narrative, not braces.
-        # When on_delta is given, stream: `narrative` is field #1 of the schema, so
-        # it generates first and we push it to the UI live while the (invisible)
-        # state JSON streams after it. The final object is read the same either way.
+        # schema. Application validators still check references and field combinations;
+        # schema compliance does not guarantee semantic correctness.
+        # The leading mode field decides whether the response is narration or a private
+        # memory request. Narrative streams only after mode is `narrate`.
         if on_delta is not None:
-            completion = _stream_completion(client, request_kwargs, on_delta)
+            completion = _stream_completion(client, request_kwargs, relay)
         else:
             completion = client.chat.completions.parse(**request_kwargs)
         usage = getattr(completion, "usage", None)  # may be absent on a stream
-        input_tokens = usage.prompt_tokens if usage else 0
-        output_tokens = usage.completion_tokens if usage else 0
+        input_tokens, output_tokens, cached_input_tokens = usage_counts(usage)
         msg = completion.choices[0].message
         result = msg.parsed
         if result is None:
             failure_type = "refusal" if getattr(msg, "refusal", None) else "incomplete"
-    except Exception:
-        latency_ms = (time.time() - t_start) * 1000
-        if session_stats is not None:
-            session_stats.record(CallRecord(
-                turn=state.session_turn, player_input=player_input[:120],
-                success=False, failure_type=failure_type or "exception",
-                retry_succeeded=False, input_tokens=input_tokens,
-                output_tokens=output_tokens, latency_ms=latency_ms, model=model,
-            ))
+    except Exception as exc:
+        log(False, failure_type or type(exc).__name__)
         raise
 
-    latency_ms = (time.time() - t_start) * 1000
-    if session_stats is not None:
-        session_stats.record(CallRecord(
-            turn=state.session_turn, player_input=player_input[:120],
-            success=result is not None, failure_type=failure_type,
-            retry_succeeded=False, input_tokens=input_tokens,
-            output_tokens=output_tokens, latency_ms=latency_ms, model=model,
-        ))
+    log(result is not None, failure_type)
     if result is None:
         raise RuntimeError(f"structured output failed: {failure_type}")
+    if not allow_context_request and result.mode != "narrate":
+        raise RuntimeError("the final narrator pass requested more memory")
     result.narrative = normalize_prose(result.narrative)
     return result
-
-
-SYNOPSIS_SYSTEM_PROMPT = (
-    "You maintain a running 'story so far' for an ongoing text RPG — the durable "
-    "memory of the whole playthrough. You are given the prior synopsis and the "
-    "most recent turns being aged out of the live transcript. Fold the new events "
-    "into the synopsis and return the COMPLETE updated synopsis (not just the new "
-    "part). Plain prose, a few short paragraphs at most. Preserve what matters for "
-    "continuity: named people and places, promises, debts, threats, and bargains, "
-    "consequences of what the player did, unresolved threads, and how key "
-    "relationships stand. Compress old detail rather than deleting it — keep the "
-    "through-line intact. NEVER drop a named person, place, promise, debt, or "
-    "unresolved thread: compress the wording, not the facts. As the story grows, "
-    "let the synopsis grow to more paragraphs rather than losing its early "
-    "chapters. Drop only moment-to-moment scenery that carries no future weight. "
-    "Write it so a narrator could read it and continue the story without "
-    "contradicting anything."
-)
-
-
-def update_synopsis(client, prior_synopsis: str, evicted_turns: list[str],
-                    model=MODEL_SUMMARY, session_stats=None) -> str:
-    """Fold the oldest turns (the ones being dropped from recent history) into the
-    running "story so far" summary and return the whole updated summary. It keeps
-    what matters — people, places, promises, consequences, open threads — and only
-    drops passing scenery. On any failure it returns the old summary unchanged, so
-    memory is never lost."""
-    prior = prior_synopsis.strip() or "(none yet)"
-    block = "\n".join(evicted_turns) if evicted_turns else "(no new turns)"
-    user_message = (
-        f"PRIOR SYNOPSIS:\n{prior}\n\n"
-        f"NEW TURNS TO FOLD IN (oldest first):\n{block}\n\n"
-        "Return the complete updated synopsis."
-    )
-    t_start = time.time()
-    try:
-        response = client.chat.completions.create(
-            model=model,
-            max_completion_tokens=900,
-            **reasoning_kwargs("none"),
-            messages=[
-                {"role": "system", "content": SYNOPSIS_SYSTEM_PROMPT},
-                {"role": "user", "content": user_message},
-            ],
-        )
-    except Exception:
-        return prior_synopsis
-    latency_ms = (time.time() - t_start) * 1000
-    if session_stats is not None:
-        session_stats.record(CallRecord(
-            turn=-1,
-            player_input="[synopsis]",
-            success=True,
-            failure_type=None,
-            retry_succeeded=False,
-            input_tokens=response.usage.prompt_tokens,
-            output_tokens=response.usage.completion_tokens,
-            latency_ms=latency_ms,
-            model=model,
-        ))
-    updated = response.choices[0].message.content.strip()
-    return updated or prior_synopsis
-
-
-# ── arc sealing ────────────────────────────────────────────────────────────────
-# The synopsis has a fixed size budget, so folding turns into it forever means
-# re-compressing the same text every time — early detail thins out and eventually
-# disappears. Once it grows past this many characters we stop squeezing and SEAL the
-# stretch into an immutable ArcSummary, then start a fresh synopsis from a short
-# bridge. Sealed arcs are never rewritten again and stay searchable, so the past is
-# retrieved instead of crushed. Chars (not tokens) keeps this dependency-free; ~4
-# chars/token, so this trips a little under the 900-token synopsis ceiling.
-ARC_SEAL_CHARS = 2800
-
-ARC_SEAL_SYSTEM_PROMPT = (
-    "You are closing out a chapter of an ongoing text RPG's durable memory. You are "
-    "given the 'story so far' for a stretch of play that is now being sealed — it "
-    "will NEVER be rewritten again, so nothing may be lost that a narrator might "
-    "need later. Return exactly two parts:\n"
-    "TITLE: a short evocative name for this stretch (a few words), on the first line.\n"
-    "Then a BRIDGE: two to four sentences, plain prose, capturing ONLY what still "
-    "matters going forward — where the player stands right now, who they are entangled "
-    "with, and every unresolved thread, promise, debt, or threat that is still open. "
-    "The sealed chapter keeps the full history; the bridge is what carries into the "
-    "next chapter, so favour open threads over finished ones. No preamble, no markdown."
-)
-
-
-def seal_arc(client, synopsis: str, model=MODEL_SUMMARY, session_stats=None) -> dict | None:
-    """Close out the current synopsis stretch. Returns {title, bridge} or None on
-    failure (caller then just keeps the synopsis as-is — memory is never lost)."""
-    body = (synopsis or "").strip()
-    if not body:
-        return None
-    t_start = time.time()
-    try:
-        response = client.chat.completions.create(
-            model=model,
-            max_completion_tokens=400,
-            **reasoning_kwargs("none"),
-            messages=[
-                {"role": "system", "content": ARC_SEAL_SYSTEM_PROMPT},
-                {"role": "user", "content": f"STORY SO FAR (the stretch being sealed):\n{body}"},
-            ],
-        )
-    except Exception:
-        return None
-    if session_stats is not None:
-        session_stats.record(CallRecord(
-            turn=-1, player_input="[arc-seal]", success=True, failure_type=None,
-            retry_succeeded=False, input_tokens=response.usage.prompt_tokens,
-            output_tokens=response.usage.completion_tokens,
-            latency_ms=(time.time() - t_start) * 1000, model=model,
-        ))
-    raw = (response.choices[0].message.content or "").strip()
-    if not raw:
-        return None
-    title, _, bridge = raw.partition("\n")
-    title = title.strip().lstrip("#").strip(" *\"'")
-    if title.lower().startswith("title:"):
-        title = title[6:].strip()
-    bridge = bridge.strip()
-    if bridge.lower().startswith("bridge:"):
-        bridge = bridge[7:].strip()
-    if not title or not bridge:
-        return None
-    return {"title": title, "bridge": bridge}
-
-
-def maybe_seal_arc(client, state, model=MODEL_SUMMARY, session_stats=None) -> bool:
-    """Seal the current stretch into an immutable arc if the synopsis has outgrown its
-    budget. Mutates `state` (appends to state.arcs, resets state.synopsis to the
-    bridge, moves the arc-start markers). Returns True if an arc was sealed.
-
-    Safe by construction: on any failure nothing changes and the synopsis simply keeps
-    rolling as it does today.
-    """
-    if len(state.synopsis or "") < ARC_SEAL_CHARS:
-        return False
-    sealed = seal_arc(client, state.synopsis, model, session_stats)
-    if not sealed:
-        return False
-    state.arcs.append(ArcSummary(
-        title=sealed["title"],
-        text=state.synopsis,
-        turn_start=state.arc_started_turn,
-        turn_end=state.session_turn,
-        day_start=state.arc_started_day,
-        day_end=state.day,
-    ))
-    state.synopsis = sealed["bridge"]
-    state.arc_started_turn = state.session_turn
-    state.arc_started_day = state.day
-    return True
-
-
-CHRONICLER_SYSTEM_PROMPT = (
-    "You are the player character keeping a personal travel journal during an "
-    "ongoing text RPG. Given the story so far and the most recent events, write "
-    "the NEXT short journal entry — three to six sentences, first person, past "
-    "tense, as if jotting down what just happened and how it sat with them. "
-    "Cover the recent stretch, not the whole history, and don't repeat earlier "
-    "entries. Name the people and places that mattered. Write it entirely in this "
-    "voice and tone: {tone}. Output exactly two parts: a short evocative TITLE on "
-    "the first line, then the entry. No preamble, no quotation marks, no markdown."
-)
-
-
-def write_journal_chapter(client, synopsis: str, recent_events: list[str], tone: str,
-                          turn: int, day: int = 0, model=MODEL_SUMMARY,
-                          session_stats=None) -> dict | None:
-    """Compose one player-facing journal chapter from snapshots of game state.
-    Pure read of its string inputs — safe to run on a background thread. Returns
-    {turn, day, title, text} or None on failure (a missed chapter is harmless)."""
-    spine = synopsis.strip() or "(the story has barely begun)"
-    recent = "\n".join(recent_events[-12:]) if recent_events else "(nothing notable yet)"
-    system = CHRONICLER_SYSTEM_PROMPT.format(tone=tone or "the character's own plain, honest voice")
-    day_line = f"It is day {day} of the journey.\n" if day else ""
-    user_message = (
-        f"{day_line}STORY SO FAR:\n{spine}\n\nMOST RECENT EVENTS (oldest first):\n{recent}\n\n"
-        "Write the next journal entry."
-    )
-    t_start = time.time()
-    try:
-        response = client.chat.completions.create(
-            model=model,
-            max_completion_tokens=320,
-            **reasoning_kwargs("none"),
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user_message},
-            ],
-        )
-    except Exception:
-        return None
-    latency_ms = (time.time() - t_start) * 1000
-    if session_stats is not None:
-        session_stats.record(CallRecord(
-            turn=-1, player_input="[chronicle]", success=True, failure_type=None,
-            retry_succeeded=False, input_tokens=response.usage.prompt_tokens,
-            output_tokens=response.usage.completion_tokens, latency_ms=latency_ms, model=model,
-        ))
-    raw = (response.choices[0].message.content or "").strip()
-    if not raw:
-        return None
-    title, _, body = raw.partition("\n")
-    title = title.strip().lstrip("#").strip(" *\"'") or "Journal entry"
-    body = normalize_prose(body.strip()) or title
-    return {"turn": turn, "day": day, "title": title, "text": body}
 
 
 ADJUDICATOR_SYSTEM_PROMPT = (
@@ -1281,359 +890,12 @@ def run_adjudication(client, action_text: str, state_block: str, enemy_block: st
     latency_ms = (time.time() - t_start) * 1000
     if session_stats is not None:
         usage = getattr(completion, "usage", None)
+        input_tokens, output_tokens, cached_input_tokens = usage_counts(usage)
         session_stats.record(CallRecord(
             turn=-1, player_input="[adjudicate]", success=True, failure_type=None,
             retry_succeeded=False,
-            input_tokens=getattr(usage, "prompt_tokens", 0) if usage else 0,
-            output_tokens=getattr(usage, "completion_tokens", 0) if usage else 0,
+            input_tokens=input_tokens, output_tokens=output_tokens,
+            cached_input_tokens=cached_input_tokens,
             latency_ms=latency_ms, model=model,
         ))
     return completion.choices[0].message.parsed
-
-
-DIRECTOR_MANIFEST_SYSTEM_PROMPT = (
-    "You keep the thread ledger for a solo text RPG, between the player's input and "
-    "the narrator's reply. A THREAD is a longer undertaking with steps — an "
-    "apprenticeship, an investigation, a paid job. You are shown the running threads "
-    "with their steps, any offered thread shapes the player's words hinted at, the "
-    "recent turns, and what the player just typed. You decide three things and "
-    "nothing else:\n"
-    "- thread: the ONE running thread this turn engages, or the ONE offered shape "
-    "the player is starting, by exact id. An offered shape is only shown because the "
-    "player's words matched it THIS turn — if their input plainly asks for or begins "
-    "that undertaking (asking to be taught, taking a job, starting to dig into a "
-    "mystery, seeking to join something), return its id; that IS the clear case. "
-    "Return null only when the match was incidental — a stray verb, idle talk, "
-    "someone else's undertaking — or the turn is about something else entirely.\n"
-    "- completed_stages: step ids whose done-when condition the story has now "
-    "CLEARLY met, judged from what has ALREADY happened in the recent turns — never "
-    "from what the player merely announces or wishes. Be conservative: completing a "
-    "step early skips story the player would have enjoyed. Usually empty or one id.\n"
-    "- abandoned: true only when the player has plainly walked away from the engaged "
-    "thread, or its dies-when line has come true.\n"
-    "Some offered shapes carry a rarity. UNCOMMON needs real, stated intent - never a "
-    "stray verb. RARE opens only on unmistakable intent AND fiction that has genuinely "
-    "put the thing within reach: wanting the ear of a throne is not the same as having "
-    "a road to it. When a rare shape isn't in reach yet, return null - the wanting can "
-    "still play out in prose without a ledger entry.\n"
-    "Use only the exact ids you were given. When unsure, return null and nothing "
-    "completed — a missed beat costs nothing; a wrong one derails the story."
-)
-
-
-def _manifest_threads_block(state: EngineState, procedures: dict) -> str:
-    """The running threads as the manifest judge sees them: each step with its
-    done-when line, done steps marked, plus the thread's dies-when condition."""
-    lines = []
-    for t in state.threads:
-        proc = procedures.get(t.procedure_id)
-        if proc is None:
-            continue
-        lines.append(f"- RUNNING: {proc.id}")
-        for s in proc.stages:
-            if s.id in t.done_stages:
-                lines.append(f"    {s.id} [done]")
-            else:
-                flags = " (optional)" if s.optional else ""
-                exit_bit = f" — done when: {s.exit}" if s.exit else ""
-                lines.append(f"    {s.id}{flags}{exit_bit}")
-        if proc.abort:
-            lines.append(f"    dies when: {proc.abort}")
-    return "\n".join(lines)
-
-
-def run_manifest(client, state: EngineState, hot_context: list[str], player_input: str,
-                 openable: list[str], procedures: dict,
-                 model=MODEL_NARRATIVE, session_stats=None) -> DirectorManifest | None:
-    """The small first-pass call of a two-pass turn: judge which thread this turn
-    touches and whether a step finished. Gated by director.manifest_gate, so
-    ordinary turns never pay for it. Uses MODEL_NARRATIVE on purpose — this is
-    judgment, and its quality should track the narrative model.
-
-    Returns None on any failure; the caller treats that as 'nothing engaged',
-    so a dead API can never advance or open a thread."""
-    threads_block = _manifest_threads_block(state, procedures)
-    rarity_tags = {
-        "uncommon": " [UNCOMMON - real intent only]",
-        "rare": " [RARE - unmistakable intent AND within genuine reach]",
-    }
-    offered = []
-    for pid in openable:
-        proc = procedures.get(pid)
-        if proc:
-            offered.append(f"- OFFERED: {proc.id}{rarity_tags.get(proc.rarity, '')} — "
-                           f"{proc.blurb or proc.label}")
-    recent = "\n".join(hot_context[-6:]) if hot_context else "(the story is just beginning)"
-    user_message = (
-        f"RUNNING THREADS:\n{threads_block or '(none)'}\n\n"
-        f"OFFERED SHAPES (the player's words hinted at these):\n"
-        f"{chr(10).join(offered) or '(none)'}\n\n"
-        f"RECENT TURNS (oldest first):\n{recent}\n\n"
-        f"PLAYER INPUT THIS TURN:\n{player_input}\n\n"
-        "Judge the ledger."
-    )
-    t_start = time.time()
-    try:
-        completion = client.chat.completions.parse(
-            model=model,
-            max_completion_tokens=500,
-            messages=[
-                {"role": "system", "content": DIRECTOR_MANIFEST_SYSTEM_PROMPT},
-                {"role": "user", "content": user_message},
-            ],
-            response_format=DirectorManifest,
-            **reasoning_kwargs(),
-        )
-    except Exception:
-        return None
-    if session_stats is not None:
-        usage = getattr(completion, "usage", None)
-        session_stats.record(CallRecord(
-            turn=state.session_turn, player_input="[manifest]", success=True,
-            failure_type=None, retry_succeeded=False,
-            input_tokens=getattr(usage, "prompt_tokens", 0) if usage else 0,
-            output_tokens=getattr(usage, "completion_tokens", 0) if usage else 0,
-            latency_ms=(time.time() - t_start) * 1000, model=model,
-        ))
-    return completion.choices[0].message.parsed
-
-
-CONSOLIDATOR_SYSTEM_PROMPT = (
-    "You compact the OLDEST stretch of a ledger of established facts from an ongoing "
-    "text RPG. Merge overlapping, superseded, and fragmentary entries into fewer, "
-    "plainer lines. HARD RULES: never invent anything; never lose a name, place, "
-    "debt, promise, number, or consequence - compress the wording, not the facts; "
-    "keep an entry's location tag when its merged sources share one, else null; "
-    "return STRICTLY FEWER lines than you were given. These lines are ground truth "
-    "a narrator must be able to rely on afterward."
-)
-
-
-def run_consolidation(client, lines: list[str], model=MODEL_SUMMARY,
-                      session_stats=None) -> FactMerge | None:
-    """One compaction call over a ledger's oldest lines. Pure read of its inputs -
-    safe on a background thread. None on failure (nothing changes; the ledger just
-    stays long until the next pass)."""
-    body = "\n".join(f"- {ln}" for ln in lines)
-    t_start = time.time()
-    try:
-        completion = client.chat.completions.parse(
-            model=model,
-            max_completion_tokens=600,
-            messages=[
-                {"role": "system", "content": CONSOLIDATOR_SYSTEM_PROMPT},
-                {"role": "user", "content": f"THE OLDEST ENTRIES (merge these):\n{body}"},
-            ],
-            response_format=FactMerge,
-            **reasoning_kwargs("none"),  # pure compaction; no reasoning needed
-        )
-    except Exception:
-        return None
-    if session_stats is not None:
-        usage = getattr(completion, "usage", None)
-        session_stats.record(CallRecord(
-            turn=-1, player_input="[consolidate]", success=True, failure_type=None,
-            retry_succeeded=False,
-            input_tokens=getattr(usage, "prompt_tokens", 0) if usage else 0,
-            output_tokens=getattr(usage, "completion_tokens", 0) if usage else 0,
-            latency_ms=(time.time() - t_start) * 1000, model=model,
-        ))
-    return completion.choices[0].message.parsed
-
-
-WORLD_DIRECTOR_SYSTEM_PROMPT = (
-    "You are the unseen director of a living world in a solo text RPG. Between the "
-    "player's scenes the world keeps turning on its own. Given the story so far, the "
-    "established world facts, the people known, and the open quests, propose ONE or "
-    "TWO small developments that advance threads ALREADY in motion while the player "
-    "is elsewhere: an NPC acts on a known grudge or goal, travels somewhere, a planted "
-    "tension escalates or cools, word spreads. STRICT RULES — only use people, places, "
-    "and quests that already exist (reuse the exact NPC ids and quest ids given); never "
-    "invent new named characters or locations; never change the player's health, "
-    "inventory, or position; never contradict an established fact. Keep developments "
-    "quiet and plausible — the world breathing, not a plot twist. If nothing should "
-    "change yet, return an empty developments list.\n\n"
-    "FRONTS — the world's slow weather. A front is a threat or opportunity with its own "
-    "agenda (a gang consolidating the docks, a sickness moving upriver, a rival outfit "
-    "growing bold), built ONLY from people, places, and tensions play has already "
-    "created — never invented from nothing. At most ONE front move per tick, and most "
-    "ticks should make none: open a front only when the story has genuinely grown the "
-    "material for it; advance one by a single step, and every advance MUST plant one "
-    "visible sign in the world through its sign field — something a person standing "
-    "there could notice, never narration of intent; resolve one when it comes due or "
-    "abates, with a final sign. A front marked as at its final step must come due or "
-    "abate now. Fronts are never named as fronts anywhere: the player only ever meets "
-    "the signs."
-)
-
-
-def apply_front_move(state: EngineState, move) -> str | None:
-    """Fold the tick's front move into the ledger, every rule enforced here: the cap
-    on live fronts, the per-front cooldown, the climax, and the sign requirement.
-    A move that breaks a rule is silently dropped (a missed move costs nothing).
-    Returns a summary line for the debug log, or None. Game thread only."""
-    fid = re.sub(r"[^a-z0-9]+", "-", (move.front_id or "").lower()).strip("-")
-    if not fid:
-        return None
-    if move.action == "open":
-        if (len(state.live_fronts()) >= state.MAX_FRONTS or state.find_front(fid)
-                or not move.title.strip() or not move.agenda.strip()):
-            return None
-        state.fronts.append(Front(
-            id=fid, title=move.title.strip(), agenda=move.agenda.strip(),
-            created_turn=state.session_turn, last_advanced_turn=state.session_turn,
-        ))
-        return f"front opened: {move.title.strip()}"
-    front = state.find_front(fid)
-    if front is None or front.resolved:
-        return None
-    if move.action == "advance":
-        moved_recently = (state.session_turn - max(front.created_turn, front.last_advanced_turn)
-                          < state.FRONT_COOLDOWN_TURNS)
-        sign = (move.sign or "").strip()
-        if moved_recently or front.clock >= state.FRONT_CLIMAX or not sign:
-            return None
-        front.clock += 1
-        front.last_advanced_turn = state.session_turn
-        front.signs.append(sign)
-        loc = (move.sign_location or "").strip() or None
-        if not any(f.text == sign and f.location == loc for f in state.world_facts):
-            state.world_facts.append(WorldFact(text=sign, location=loc,
-                                               turn=state.session_turn))
-        return f"front advanced ({front.clock}/{state.FRONT_CLIMAX}): {sign}"
-    if move.action == "resolve":
-        front.resolved = True
-        sign = (move.sign or "").strip()
-        if sign:
-            loc = (move.sign_location or "").strip() or None
-            if not any(f.text == sign and f.location == loc for f in state.world_facts):
-                state.world_facts.append(WorldFact(text=sign, location=loc,
-                                                   turn=state.session_turn))
-        return f"front resolved: {front.title}" + (f" — {sign}" if sign else "")
-    return None
-
-
-def run_world_tick(client, synopsis: str, facts_block: str, npcs_block: str,
-                   quests_block: str, recent_block: str = "", fronts_block: str = "",
-                   model=MODEL_SUMMARY, session_stats=None) -> WorldTick | None:
-    """Ask the world-director for 1–2 offscreen developments on EXISTING entities,
-    plus at most one front move. Pure read of its string inputs — safe on a
-    background thread. Returns a WorldTick (possibly empty) or None on failure
-    (a missed tick is harmless)."""
-    spine = synopsis.strip() or "(the story has barely begun)"
-    user_message = (
-        f"STORY SO FAR:\n{spine}\n\n"
-        f"ESTABLISHED WORLD FACTS:\n{facts_block or '(none)'}\n\n"
-        f"PEOPLE KNOWN (use these exact ids):\n{npcs_block or '(none)'}\n\n"
-        f"OPEN QUESTS (use these exact ids):\n{quests_block or '(none)'}\n\n"
-        f"FRONTS IN MOTION (use these exact ids; one move at most, most ticks none):\n"
-        f"{fronts_block or '(none brewing — you may open ONE if play has made real material for it)'}\n\n"
-        f"RECENT EVENTS (what the player just did — react to this, don't repeat it):\n"
-        f"{recent_block or '(nothing notable yet)'}\n\n"
-        "Propose the next developments (or an empty list)."
-    )
-    t_start = time.time()
-    try:
-        completion = client.chat.completions.parse(
-            model=model,
-            max_completion_tokens=500,
-            messages=[
-                {"role": "system", "content": WORLD_DIRECTOR_SYSTEM_PROMPT},
-                {"role": "user", "content": user_message},
-            ],
-            response_format=WorldTick,
-            **reasoning_kwargs(),  # judgment (offscreen developments) — global level
-        )
-    except Exception:
-        return None
-    latency_ms = (time.time() - t_start) * 1000
-    if session_stats is not None:
-        usage = getattr(completion, "usage", None)
-        session_stats.record(CallRecord(
-            turn=-1, player_input="[world-tick]", success=True, failure_type=None,
-            retry_succeeded=False,
-            input_tokens=usage.prompt_tokens if usage else 0,
-            output_tokens=usage.completion_tokens if usage else 0,
-            latency_ms=latency_ms, model=model,
-        ))
-    return completion.choices[0].message.parsed
-
-
-def apply_world_tick(state: EngineState, tick: WorldTick) -> list[str]:
-    """Fold offscreen developments into EXISTING state only — never creates a new
-    named NPC or place, never touches the player's hp/inventory/position. Returns
-    the summaries actually applied (for logging). Caller must be the sole state
-    writer (the game thread)."""
-    applied = []
-    if getattr(tick, "front", None) is not None:
-        front_summary = apply_front_move(state, tick.front)
-        if front_summary:
-            applied.append(front_summary)
-    for d in tick.developments[:2]:  # defensive cap
-        did = False
-        if d.world_fact and d.world_fact.strip():
-            text = d.world_fact.strip()
-            loc = (d.world_fact_location or "").strip() or None
-            if not any(f.text == text and f.location == loc for f in state.world_facts):
-                state.world_facts.append(WorldFact(text=text, location=loc, turn=state.session_turn))
-                did = True
-        if d.npc_id and d.npc_id in state.npcs:  # EXISTING npc only — no spawning
-            rec = state.npcs[d.npc_id]
-            if d.npc_new_location and d.npc_new_location.strip():
-                rec.location = d.npc_new_location.strip()
-                did = True
-            if d.npc_note and d.npc_note.strip() and d.npc_note.strip() not in rec.facts:
-                rec.facts.append(d.npc_note.strip())
-                did = True
-        if d.quest_id and d.quest_stage and d.quest_stage.strip():
-            for q in state.quests:
-                if q.id == d.quest_id and q.status == "active":
-                    q.stages.append(d.quest_stage.strip())
-                    did = True
-                    break
-        if did:
-            applied.append(d.summary.strip())
-    return applied
-
-
-def generate_recap(client, state, hot_context: list[str], model=MODEL_SUMMARY, session_stats=None) -> str | None:
-    """A short 'previously...' recap shown when a save is resumed. Returns None
-    on failure so a recap is never allowed to block loading the game."""
-    recent = "\n".join(hot_context[-6:]) if hot_context else "No prior events recorded."
-    active_quests = ", ".join(q.title for q in state.quests if q.status == "active") or "none"
-    story_so_far = state.synopsis.strip() or "(nothing recorded yet)"
-    user_message = (
-        f"Returning player: {state.player.name}\n"
-        f"Current location: {state.location}\n"
-        f"Open objectives: {active_quests}\n"
-        f"Story so far:\n{story_so_far}\n\n"
-        f"Most recent events (oldest to newest):\n{recent}\n\n"
-        "Write the recap."
-    )
-    try:
-        t_start = time.time()
-        response = client.chat.completions.create(
-            model=model,
-            max_completion_tokens=180,
-            **reasoning_kwargs("none"),
-            messages=[
-                {"role": "system", "content": "You write a brief 'previously...' recap for a player returning to a text RPG. Two to four sentences, second person, present tense. Remind them where they are, what just happened, and any thread left open. Plain prose, no preamble, no bullet points, no quotation marks around the whole thing."},
-                {"role": "user", "content": user_message},
-            ],
-        )
-        latency_ms = (time.time() - t_start) * 1000
-        if session_stats is not None:
-            session_stats.record(CallRecord(
-                turn=-1,
-                player_input="[recap]",
-                success=True,
-                failure_type=None,
-                retry_succeeded=False,
-                input_tokens=response.usage.prompt_tokens,
-                output_tokens=response.usage.completion_tokens,
-                latency_ms=latency_ms,
-                model=model,
-            ))
-        return normalize_prose(response.choices[0].message.content.strip())
-    except Exception:
-        return None

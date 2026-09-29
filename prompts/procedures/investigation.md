@@ -1,3 +1,5 @@
+<!-- [TODO] Current-engine reference only. Do not wire into the target architecture. -->
+
 # investigation
 order: sequence
 cues: investigate, look into, find out what, find out who, get to the bottom, dig into, track down, follow the trail, what really happened, who did this, solve

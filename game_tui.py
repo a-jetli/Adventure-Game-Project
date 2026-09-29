@@ -1,9 +1,7 @@
 """Textual entry point for The Game (terminal UI).
 
-The parallel of the retired legacy/game_ui.py (pygame), reusing the same
-toolkit-agnostic driver (game/driver.py). The app starts the driver on a worker
-thread itself, so this is
-just: build the app with the configured theme and run it.
+Build the app with the configured theme and run it. The app starts the gameplay
+driver on its own worker thread.
 
 Run:  python3 game_tui.py
 """

@@ -1,3 +1,5 @@
+<!-- [TODO] Current-engine reference only. Do not wire into the target architecture. -->
+
 # THE GAME - PACING NOTES
 
 Short when-it's-time notes the engine injects when its own counters say the

@@ -1,3 +1,5 @@
+<!-- [TODO] Current-engine reference only. Do not wire into the target architecture. -->
+
 # character
 
 > IF (and only if) this turn introduces a NEW named person, build them on the

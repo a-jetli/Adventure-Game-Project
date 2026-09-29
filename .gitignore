@@ -1,27 +1,33 @@
 .env
+.env.*
+!.env.example
 key.txt
 __pycache__/
 *.pyc
 *.pyo
 logs/
+data/
 .DS_Store
 
-# personal working notes + design docs, not for the repo (changelog,
-# implementation details, port checklist, theorycrafting, design refs)
-docs/
+# Local plans, evaluation notes, and working documentation.
+/docs/
 
-# CLI-only session recorder + its artifacts (testing tool, never shipped)
+# Local recordings and generated evaluation data.
 tests/playthrough.py
 tests/transcripts/
 tests/.gamelogs/
 tests/.session_state.pkl
 tests/.session_hot.json
 tests/.session_meta.json
-# stress-test / judgment inputs for the CLI recorder (gitignored, not shipped)
+# Local scenario inputs.
 tests/inputs/
 tests/inputs_*.txt
 
-# retired pygame front-end (moved out of the tracked tree during the Textual port)
+# per-save turn traces from logged saves (debug output; the debugging/ code is tracked)
+debugging/traces/
+debugging/memory-live/
+
+# Local archives and reference material.
 legacy/
 
 # personal resume audit (not repo content)

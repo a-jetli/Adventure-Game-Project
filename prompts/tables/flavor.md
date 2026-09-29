@@ -1,3 +1,5 @@
+<!-- [TODO] Current-engine reference only. Do not wire into the target architecture. -->
+
 # flavor
 
 > One ambient note, this turn only. It is texture, never plot: no hooks, no

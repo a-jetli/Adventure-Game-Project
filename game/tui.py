@@ -1,15 +1,8 @@
 """Textual front-end for The Game.
 
-`GameApp` is a `textual.App` that also implements `GameUIProtocol` (`game/uikit.py`),
-so the toolkit-agnostic driver (`game/driver.py`) drives it exactly like the pygame
-`GameUI` — the app IS the `ui` the driver talks to (the pygame `GameUI` does the same
-double duty).
-
-Threading model: the driver runs on its own worker thread and blocks on
-`threading.Event` latches for input/menus/combat, the
-same pattern as pygame. The ONE difference from pygame: Textual lets only its event
-loop touch the screen, so every screen mutation from the worker is marshalled via
-`call_from_thread` (wrapped in `_from_thread`). "Wrap, don't rewrite."
+`GameApp` implements `GameUIProtocol` for the gameplay driver. The driver runs on a
+worker thread and waits for input, menus, and combat choices through events. Only
+Textual's event loop updates widgets; `_from_thread` dispatches those updates.
 
 Look & feel: a custom Textual theme is generated from the shared `game/palette` so the
 chrome (borders, panels, footer, selection) matches the narrative's accent colors.
@@ -37,6 +30,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
+from textual.suggester import SuggestFromList
 from textual.theme import Theme
 from textual.widgets import (Button, Collapsible, Input, OptionList, Static,
                              TextArea)
@@ -77,28 +71,25 @@ _VS = "\uFE0E"
 # · ▸ list marker · ● sun/moon — glyphs with ink in them, one family.
 _COMMANDS = [
     "/inventory   /map", "/hp          /people", "/time        /quests",
-    "/find [w]    /recap", "/save        /undo", "/sheet       /help",
+    "/rumors      /read", "/save        /load", "/sheet       /help",
 ]
+
+_COMMAND_COMPLETIONS = (
+    "/theme", "/time", "/tutorial", "/inventory", "/map", "/hp", "/people",
+    "/quests", "/rumors", "/read", "/save", "/load", "/sheet", "/help",
+    "/weather", "/coin", "/location", "/chronicle", "/use", "/equip",
+    "/settings", "/quit",
+)
 
 # Keyboard tips shown under the command crib — the footer row used to carry
 # these; reclaiming that line for the story moved them here.
 _TIPS = [
     "─" * 20,
     "any key  skips text", "Esc      pause menu",
-    "Ctrl+↑/↓ move a card", "Ctrl+Q   quit",
+    "Right arrow completes /commands", "Ctrl+↑/↓ move a card", "Ctrl+Q   quit",
 ]
 
-# ── the sky strip: a pixel-art horizon diorama in the World card ──────────────
-# Half-block rendering: every cell is "▀" with foreground = upper pixel and
-# background = lower pixel, so the 4 text rows become a 26×8 pixel canvas — real
-# pixel art out of pure text, no images, no deps. Painted per turn from the same
-# signals as before (in-game hour, the model-authored weather phrase, the day
-# counter): a sky gradient that walks dawn→noon→dusk→night, a sun disc that arcs
-# and reddens toward the horizons, a moon that keeps a 28-day phase cycle off the
-# calendar, per-night stars, cloud banks, rain/snow, ground fog, and a rolling
-# ground silhouette (snowed over when it snows). The whole strip leans slightly
-# toward the theme's surface color so it sits on any of the seven cards; the
-# arc moving between turns is still the only animation.
+# Weather panorama drawn with colored half-block cells.
 _SKY_W = 26
 _SKY_PX_H = 8            # 4 text rows of half-blocks
 _SKY_GROUND = 7          # bottom pixel row is ground; hills rise into row 6
@@ -259,7 +250,7 @@ def _render_sky(hour: float, weather: str, day: int, theme: dict,
                 px[6][c] = _blend(px[6][c], bank, 0.6)
                 px[7][c] = _blend(px[7][c], bank, 0.5)
 
-    t = Text()
+    t = Text(no_wrap=True, overflow="crop")
     for r in range(0, _SKY_PX_H, 2):
         for c in range(_SKY_W):
             t.append("▀", style=f"{_hex(px[r][c])} on {_hex(px[r + 1][c])}")
@@ -381,7 +372,7 @@ class ChoiceScreen(ModalScreen):
         self._deliver = deliver                  # callback(value) -> stores + sets latch
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="modal-box"):
+        with VerticalScroll(id="modal-box"):
             if self._subtitle:
                 yield Static(self._subtitle, id="modal-subtitle")
             for text, rgb in self._status_lines:
@@ -480,177 +471,108 @@ class ThemeScreen(ModalScreen):
             event.stop()
 
 
-class NewGameScreen(ModalScreen):
-    """The new-game creation form (replaces the old linear name→setting→background
-    →tone prompts). One screen, two modes: CREATE (name + optional setting /
-    background / voice, an Advanced fold for exact stats, and links to start from a
-    template or import a sheet) and IMPORT (paste a sheet or give a file path,
-    validated inline). Every path resolves to one thing — a character-sheet dict —
-    delivered to the worker via the same latch pattern the menus use.
+class APIKeyScreen(ModalScreen):
+    """Credential entry kept out of gameplay input and command history."""
 
-    `templates` is [(label, sheet_dict)] pre-parsed by the driver; `resolve` turns
-    an import path-or-paste into a sheet dict (or None). `deliver(result)` stores
-    the result and releases the worker's latch; result is
-    {"setting": str, "sheet": dict} or None (backed out)."""
-
-    def __init__(self, templates, resolve, deliver):
+    def __init__(self, deliver):
         super().__init__()
-        self._templates = list(templates or [])
-        self._resolve = resolve
         self._deliver = deliver
-        self._base_sheet: dict = {}   # gear/deeds from a loaded template ride here
-        self._import_mode = False
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="modal-box"):
+            yield Static("Saved in the project's private .env file.\n"
+                         "Leave blank only for a local provider that needs no key.")
+            yield Input(password=True, placeholder="Paste your API key", id="api-key")
+            with Vertical(id="modal-options"):
+                yield Button("Save", id="key-save")
+                yield Button("Cancel", id="key-cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#modal-box").border_title = "Provider API key"
+        self.query_one("#api-key", Input).focus()
+
+    def _finish(self, save: bool) -> None:
+        field = self.query_one("#api-key", Input)
+        result = {"api_key": field.value.strip()} if save else None
+        field.value = ""
+        self._deliver(result)
+        self.dismiss()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self._finish(True)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        self._finish(event.button.id == "key-save")
+
+    def on_key(self, event) -> None:
+        if event.key == "escape":
+            event.stop()
+            self._finish(False)
+
+
+class NewGameScreen(ModalScreen):
+    """Five free-text fields for a new campaign."""
+
+    def __init__(self, deliver):
+        super().__init__()
+        self._deliver = deliver
 
     def compose(self) -> ComposeResult:
         with Vertical(id="ng-frame"):
             with VerticalScroll(id="ng-scroll"):
+                yield Static("Make this your own. All fields are optional; examples "
+                             "are suggestions, not selections.", classes="ng-hint")
                 with Vertical(id="ng-create"):
                     yield Static("Name", classes="ng-label")
-                    yield Input(placeholder="who are you? (blank → Wanderer)", id="ng-name")
-                    yield Static("Setting (optional)", classes="ng-label")
-                    yield Input(placeholder="blank → grounded low fantasy", id="ng-setting")
+                    yield Input(placeholder="e.g. Ada, Rowan, Captain Finch", id="ng-name")
+                    yield Static("Blank name: Wanderer.", classes="ng-hint")
+                    yield Static("Setting & genre (optional)", classes="ng-label")
+                    yield Input(placeholder="e.g. steampunk city, space frontier, medieval fantasy", id="ng-setting")
+                    yield Static("Blank setting: medieval fantasy.", classes="ng-hint")
                     yield Static("Background & story (optional)", classes="ng-label")
-                    yield Static("who they are · where they've been · what they've done — "
-                                 "name any gear here and the narrator works it in",
+                    yield Static("Who are you? Mention any history or starting gear you want.",
                                  classes="ng-hint")
-                    yield TextArea(id="ng-background")
+                    yield TextArea(placeholder="e.g. a retired knight seeking quiet; an airship "
+                                   "mechanic with a debt; a botanist far from home", id="ng-background")
                     yield Static("Voice & tone (optional)", classes="ng-label")
                     yield Input(placeholder="e.g. wry, warm, a little hardboiled", id="ng-voice")
                     yield Static("the narrator aims for this; how close it lands depends "
                                  "on your model", classes="ng-hint")
-                    with Collapsible(title="Advanced — exact starting stats (optional)",
-                                     id="ng-adv", collapsed=True):
-                        yield Static("Most players just describe their kit above. Set these "
-                                     "only to lock exact values in from turn one.",
-                                     classes="ng-hint")
-                        yield Static("Vitality (HP)", classes="ng-label")
-                        yield Input(placeholder="e.g. 30", id="ng-hp")
-                        yield Static("Purse (coin)", classes="ng-label")
-                        yield Input(placeholder="e.g. 12", id="ng-coin")
-                        yield Static("For exact gear, author a sheet (see the template) "
-                                     "and use Import.", classes="ng-hint")
-                    with Horizontal(id="ng-links"):
-                        if self._templates:
-                            yield Button("Start from a template ▾", id="ng-template",
-                                         classes="ng-link")
-                        yield Button("Import a sheet →", id="ng-import", classes="ng-link")
-                with Vertical(id="ng-import-panel"):
-                    yield Static("Paste a character sheet below, or type a path to a "
-                                 ".md file.", classes="ng-hint")
-                    yield TextArea(id="ng-import-src")
-                    yield Static("Setting (optional)", classes="ng-label")
-                    yield Input(placeholder="blank → grounded low fantasy",
-                                id="ng-import-setting")
-                    yield Static("", id="ng-error", classes="ng-error")
-                    yield Button("← Back", id="ng-back", classes="ng-link")
+                yield Static("Additional notes (optional)", classes="ng-label")
+                yield TextArea(placeholder="e.g. no magic; focus on exploration; "
+                               "start aboard a failing airship", id="ng-notes")
             with Horizontal(id="ng-actions"):
                 yield Button("Begin", id="ng-begin")
                 yield Button("Cancel", id="ng-cancel")
 
     def on_mount(self) -> None:
-        self.query_one("#ng-frame").border_title = "New character"
-        self.query_one("#ng-import-panel").display = False
+        self.query_one("#ng-frame").border_title = "Your story"
         self.query_one("#ng-name", Input).focus()
-
-    # ── mode toggle ─────────────────────────────────────────────────────────────
-    def _set_import(self, on: bool) -> None:
-        self._import_mode = on
-        self.query_one("#ng-create").display = not on
-        self.query_one("#ng-import-panel").display = on
-        self.query_one("#ng-error", Static).update("")
-        if on:
-            self.query_one("#ng-import-src", TextArea).focus()
-        else:
-            self.query_one("#ng-name", Input).focus()
 
     # ── actions ─────────────────────────────────────────────────────────────────
     def on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id
         if bid == "ng-cancel":
             self._finish(None)
-        elif bid == "ng-import":
-            self._set_import(True)
-        elif bid == "ng-back":
-            self._set_import(False)
-        elif bid == "ng-template":
-            self._open_template_picker()
         elif bid == "ng-begin":
             self._begin()
 
     def on_key(self, event) -> None:
         if event.key == "escape":
-            if self._import_mode:
-                self._set_import(False)
-            else:
-                self._finish(None)
+            self._finish(None)
             event.stop()
 
-    def _open_template_picker(self) -> None:
-        options = [(label, str(i)) for i, (label, _s) in enumerate(self._templates)]
-        self.app.push_screen(
-            ChoiceScreen("Start from a template", "Loads it into the form — tweak "
-                         "anything before you begin.", "", options, "vertical", None,
-                         self._on_template_pick))
-
-    def _on_template_pick(self, value) -> None:
-        if value in ("__back__", "", None):
-            return
-        try:
-            sheet = self._templates[int(value)][1]
-        except (ValueError, IndexError):
-            return
-        self._base_sheet = dict(sheet)
-        self.query_one("#ng-name", Input).value = sheet.get("name", "")
-        self.query_one("#ng-background", TextArea).text = sheet.get("background", "")
-        self.query_one("#ng-voice", Input).value = sheet.get("tone", "")
-        if sheet.get("max_hp"):
-            self.query_one("#ng-hp", Input).value = str(sheet["max_hp"])
-        if sheet.get("coin") is not None:
-            self.query_one("#ng-coin", Input).value = str(sheet["coin"])
-
     def _begin(self) -> None:
-        if self._import_mode:
-            src = self.query_one("#ng-import-src", TextArea).text
-            sheet = self._resolve(src)
-            if not sheet:
-                self.query_one("#ng-error", Static).update(
-                    "Couldn't read that as a character sheet — it needs a `# Name` "
-                    "line. Check the path or paste again.")
-                return
-            setting = self.query_one("#ng-import-setting", Input).value.strip()
-            self._finish({"setting": setting, "sheet": sheet})
-            return
-        self._finish({"setting": self.query_one("#ng-setting", Input).value.strip(),
-                      "sheet": self._build_create_sheet()})
-
-    def _build_create_sheet(self) -> dict:
-        """Merge the create-form fields over any loaded template into a sheet dict
-        shaped exactly like `logs.parse_character_sheet` output."""
-        base = self._base_sheet
-
-        def num(widget_id, fallback):
-            raw = self.query_one(widget_id, Input).value.strip()
-            if raw:
-                m = re.search(r"-?\d+", raw)
-                if m:
-                    return int(m.group())
-            return fallback
-
-        return {
-            "name": self.query_one("#ng-name", Input).value.strip() or base.get("name", ""),
-            "background": (self.query_one("#ng-background", TextArea).text.strip()
-                           or base.get("background", "")),
-            "tone": self.query_one("#ng-voice", Input).value.strip() or base.get("tone", ""),
-            "max_hp": num("#ng-hp", base.get("max_hp", 0) or 0),
-            "coin": num("#ng-coin", base.get("coin")),
-            "weapons": base.get("weapons", []),
-            "armor": base.get("armor", []),
-            "consumables": base.get("consumables", []),
-            "trinkets": base.get("trinkets", []),
-            "deeds": base.get("deeds", []),
-            "equipped_weapon": base.get("equipped_weapon"),
-            "equipped_armor": base.get("equipped_armor"),
-        }
+        """Read only what the player typed, never the example placeholders."""
+        self._finish({
+            "name": self.query_one("#ng-name", Input).value.strip(),
+            "background": self.query_one("#ng-background", TextArea).text.strip(),
+            "tone": self.query_one("#ng-voice", Input).value.strip(),
+            "setting": self.query_one("#ng-setting", Input).value.strip(),
+            "notes": self.query_one("#ng-notes", TextArea).text.strip(),
+        })
 
     def _finish(self, result) -> None:
         self._deliver(result)
@@ -662,12 +584,8 @@ class NewGameScreen(ModalScreen):
 class GameApp(App):
     ENABLE_COMMAND_PALETTE = False  # no Ctrl+P palette; keep the footer clean
 
-    # Frame time for the smooth animations (HP drain, combat telegraph, typewriter).
-    # We sample near our 120 FPS repaint cap (UI_MAX_FPS) so motion is fine-grained;
-    # every timed animation is expressed as a *duration* and derives its frame count
-    # from this, so the cap and the look stay in sync. At a 60 FPS cap the extra ticks
-    # just coalesce — finer sampling never makes anything worse, only smoother.
-    _ANIM_DT = 1 / 120
+    # HP and combat animation ticks follow the configured repaint rate.
+    _ANIM_DT = 1 / min(120, max(1, config.UI_MAX_FPS or 60))
 
     # Typewriter pace — constant chars/sec across ALL prose, read from config
     # (UI_TYPEWRITER_CPS; 0 = instant) and switchable in-game via Settings → Text
@@ -711,7 +629,7 @@ class GameApp(App):
     .blk-combat-intro { width: 100%; height: auto; padding: 1 0; margin-bottom: 1; }
     /* sidebar host: no border of its own — it's just a column of cards. */
     #sidebar {
-        width: 34; height: 1fr; margin-left: 2;
+        width: 38; height: 1fr; margin-left: 2;
         background: transparent; padding: 0;
         scrollbar-color: $surface-lighten-2; scrollbar-background: $background;
     }
@@ -728,17 +646,26 @@ class GameApp(App):
     .card-sub { color: $text-muted; margin-bottom: 1; }
     .card-line { color: $text-muted; }
     .cmd { color: $text-muted; }
-    /* the World card's little horizon diorama */
-    #sky { width: 100%; height: 4; margin-bottom: 1; }
-    /* inspect: a compact selectable list + a detail pane below it */
+    /* Keep the selected description visually separate from the choices. */
     #inspect-list {
         height: auto; max-height: 12; width: 100%;
         background: $surface; border: none; padding: 0;
         scrollbar-color: $surface-lighten-2; scrollbar-background: $surface;
     }
     #inspect-list:focus { border: none; }
-    #inspect-list > .option-list--option-highlighted { background: $accent; color: $background; }
-    #inspect-detail { color: $text-muted; padding-top: 1; }
+    /* Selection is a subtle indicator, not a full fill: a light accent tint with the text
+       kept readable and bolded, so a highlighted name (over a coloured entity) stays legible
+       instead of being blanked out by a solid accent bar. */
+    #inspect-list > .option-list--option-highlighted { background: $accent 30%; color: $text; text-style: bold; }
+    #sky {
+        width: 26; max-width: 100%; height: 4; margin-bottom: 1;
+        overflow: hidden; text-wrap: nowrap; text-overflow: clip;
+    }
+    #inspect-detail {
+        color: $text; background: $primary 12%; border: round $primary;
+        padding: 1; margin-bottom: 1; min-height: 5;
+        border-title-color: $primary; border-title-style: bold;
+    }
 
     /* ── input + footer ── */
     #cmd {
@@ -746,6 +673,8 @@ class GameApp(App):
         border-title-color: $accent; background: $surface;
     }
     #cmd:focus { border: round $accent; }
+    #cmd > .input--suggestion { color: $accent 75%; text-style: italic; }
+    #command-matches { display: none; height: auto; margin: 0 2; color: $text-muted; }
 
     /* ── docked combat panel (replaces the old blocking modal HUD) ───── */
     #combat {
@@ -755,9 +684,12 @@ class GameApp(App):
     }
     #combat-enemies { width: 100%; height: auto; }
     #combat-player { width: 100%; height: auto; padding-top: 1; }
-    #combat-actions { width: 100%; height: 3; align: center middle; }
+    #combat-actions {
+        layout: grid; grid-size: 4; grid-columns: 1fr; grid-rows: 1;
+        grid-gutter: 1 1; width: 100%; height: auto; padding: 1 0;
+    }
     #combat-actions Button {
-        height: 1; min-width: 12; margin: 0 1; border: none;
+        height: 1; width: 1fr; min-width: 0; margin: 0; border: none;
         background: $boost; color: $foreground; text-align: center;
     }
     #combat-actions Button:focus { background: $accent; color: $background; text-style: bold; }
@@ -769,7 +701,12 @@ class GameApp(App):
     #combat-input:focus { border: round $accent; }
 
     /* ── modal (menus) ───────────────────────────────────────────────── */
-    ChoiceScreen { align: center middle; background: $background 70%; }
+    ChoiceScreen, APIKeyScreen { align: center middle; background: $background 70%; }
+    /* The theme picker previews the WHOLE app live behind it, so its overlay must not
+       dim or black out the screen (that hid the preview), and it must centre like the
+       menu. The box keeps its own $panel background below, so it stays readable. Without
+       these two rules ThemeScreen fell back to defaults: opaque backdrop, box top-left. */
+    ThemeScreen { align: center middle; background: transparent; }
     #modal-box {
         width: 60; max-width: 80%; height: auto; max-height: 90%;
         border: round $accent; border-title-color: $accent; border-title-align: center;
@@ -787,9 +724,7 @@ class GameApp(App):
     #modal-options Button:hover { background: $accent 25%; color: $foreground; }
 
     /* ── new-game creation form ──────────────────────────────────────── */
-    /* one fixed-width frame (so align:center works) holding a 1fr scroll region
-       + a pinned actions row; the frame is a definite height so the inner scroll
-       resolves and the Advanced fold scrolls instead of clipping. */
+    /* Keep Begin/Cancel visible while the form scrolls in shorter terminals. */
     NewGameScreen { align: center middle; background: $background 70%; }
     #ng-frame {
         width: 76; max-width: 92%; height: 90%;
@@ -800,26 +735,19 @@ class GameApp(App):
         height: 1fr; width: 100%;
         scrollbar-color: $surface-lighten-2; scrollbar-background: $panel;
     }
-    /* the panels inside must size to their content (not fill the viewport) or the
-       scroll region never overflows and the Advanced fold clips instead of scrolls. */
-    #ng-create, #ng-import-panel { height: auto; width: 100%; }
+    #ng-create { height: auto; width: 100%; }
     .ng-label { width: 100%; color: $accent; text-style: bold; padding-top: 1; }
     .ng-hint { width: 100%; color: $text-muted; }
-    .ng-error { width: 100%; color: $error; padding-top: 1; }
     #ng-scroll Input { width: 100%; }
     #ng-scroll TextArea { width: 100%; height: 5; }
-    #ng-import-src { height: 8; }
-    #ng-adv { padding-top: 1; }
-    #ng-links { height: auto; width: 100%; padding-top: 1; align-horizontal: left; }
-    .ng-link {
-        border: none; background: transparent; color: $accent;
-        width: auto; height: 1; margin-right: 3; padding: 0;
+    #ng-scroll Input, #ng-scroll TextArea {
+        border: round $border; background: $surface; padding: 0 1;
     }
-    .ng-link:focus { text-style: bold underline; }
+    #ng-scroll Input:focus, #ng-scroll TextArea:focus { border: round $accent; }
     #ng-actions { height: auto; width: 100%; padding-top: 1; align-horizontal: right; }
     #ng-actions Button {
         border: none; background: $boost; color: $foreground;
-        width: auto; height: 1; margin-left: 2; padding: 0 3;
+        width: auto; min-width: 0; height: 1; margin-left: 1; padding: 0 2;
     }
     #ng-actions Button:focus { background: $accent; color: $background; text-style: bold; }
     #ng-actions Button:hover { background: $accent 25%; color: $foreground; }
@@ -870,6 +798,7 @@ class GameApp(App):
         # Input history: up/down in the command box recalls earlier inputs.
         self._hist: list[str] = []
         self._hist_i: int | None = None
+        self._hist_draft = ""
         self._allow_empty = False   # honored by on_input_submitted (mirrors pygame)
         self._exiting = False
         self._worker_thread: threading.Thread | None = None
@@ -882,7 +811,7 @@ class GameApp(App):
         self.known_npcs: list[str] = []
         self.entity_info: dict[str, str] = {}
         self._status: dict | None = None
-        # Scene payload for the sidebar (sky/day/weather/coin/buffs/people/exits/
+        # Scene payload for the sidebar (day/weather/coin/buffs/people/exits/
         # chapter) — one dict pushed by the driver each turn via set_world_state.
         self._world: dict | None = None
         self._quests: list = []
@@ -894,6 +823,7 @@ class GameApp(App):
         self._inspect_map: dict[str, str] = {}      # OptionList id -> detail text
         self._inspect_by_name: dict[str, str] = {}  # lower name -> OptionList id
         self._inspect_index: dict[str, str] = {}    # OptionList id -> list position
+        self._inspected_name = ""
         # ── HP-bar drain: on damage the bar blinks once (brightens then dims) and
         #    then eases down to the new value, instead of snapping. State machine
         #    driven by one UI-thread timer; idle (timer None) means show the real HP.
@@ -943,18 +873,18 @@ class GameApp(App):
                 # Each module is a Collapsible (clickable ▶/▼ header) so it minimizes —
                 # and stays a discrete widget (foundation for clickable/animated cards).
                 with Collapsible(title="World", collapsed=False, id="card-world"):
-                    yield Static("", id="sky")
+                    yield Static("", id="sky", expand=False, shrink=False)
                     yield Static("—", id="side-location", classes="card-sub")
+                with Collapsible(title="Inspect", collapsed=False, id="card-inspect"):
+                    yield Static("Click an underlined name or choose below.", id="inspect-detail",
+                                 classes="card-line")
+                    yield OptionList(id="inspect-list")
                 with Collapsible(title="People here", collapsed=False, id="card-people"):
                     yield Static("No one about.", id="side-people", classes="card-line")
                 with Collapsible(title="Ways out", collapsed=False, id="card-ways"):
                     yield Static("No paths charted yet.", id="side-ways", classes="card-line")
-                with Collapsible(title="Journal", collapsed=False, id="card-journal"):
+                with Collapsible(title="Quests", collapsed=False, id="card-journal"):
                     yield Static("No active quests.", id="side-journal", classes="card-line")
-                with Collapsible(title="Inspect", collapsed=False, id="card-inspect"):
-                    yield OptionList(id="inspect-list")
-                    yield Static("Select a name to inspect.", id="inspect-detail",
-                                 classes="card-line")
                 with Collapsible(title="Commands & tips", collapsed=True, id="card-commands"):
                     for line in _COMMANDS:
                         yield Static(line, classes="cmd")
@@ -973,7 +903,9 @@ class GameApp(App):
             yield Input(placeholder="describe what you do…", id="combat-input")
         # No Footer row: that line belongs to the story. The bindings it used to
         # advertise live in the Commands & tips card instead (owner call 2026-07-16).
-        yield Input(placeholder="What do you do?", id="cmd")
+        yield Static("", id="command-matches", markup=False)
+        yield Input(placeholder="What do you do? Type / for commands.", id="cmd",
+                    suggester=SuggestFromList(_COMMAND_COMPLETIONS, case_sensitive=False))
 
     def on_mount(self) -> None:
         # Register a Textual theme per palette theme; apply the configured one.
@@ -1018,6 +950,9 @@ class GameApp(App):
         Unknown ids are ignored; cards missing from the list keep their default
         position after the listed ones - so an old .env survives new cards."""
         order = [s for s in (saved or "").split(",") if s]
+        if order == ["card-world", "card-people", "card-ways", "card-journal",
+                     "card-inspect", "card-commands"]:
+            order = []  # Adopt the new default; keep genuinely custom orders.
         if not order:
             return
         try:
@@ -1207,7 +1142,7 @@ class GameApp(App):
     def _mount_instant(self, b: tuple) -> None:
         self._transcript().mount(self._block_widget(b))
         self._trim_transcript()
-        self._scroll_end(force=True)
+        self._scroll_end(force=b[0] == "player")
 
     def _emit_animated(self, b: tuple) -> None:
         self._blocks.append(b)
@@ -1220,7 +1155,7 @@ class GameApp(App):
         self._trim_transcript()
         text = self._revealable_text(b)
         self._enqueue_reveal(w, self._partial_renderer(b), lambda: text, dynamic=False)
-        self._scroll_end(force=True)
+        self._scroll_end()
 
     # ── the universal reveal queue (one UI-thread timer, constant CPS) ───────────
     def _enqueue_reveal(self, widget, render, get_text, dynamic) -> _Reveal:
@@ -1431,7 +1366,7 @@ class GameApp(App):
         self.query_one("#statusbar", Static).update(t)
 
     def _update_world_card(self) -> None:
-        """The sidebar scene: sky diorama, place/day/weather/purse lines, the
+        """The sidebar scene: place/day/weather/purse lines, the
         People-here roster, and the Ways-out routes."""
         s, w, theme = self._status, self._world, self._pal()
         try:
@@ -1447,14 +1382,14 @@ class GameApp(App):
                                      season=w.get("season", "")))
         if s:
             loc = Text()
-            loc.append("◆ ", style="bold " + _hex(theme["STATUS_LABEL_COLOR"]))
-            loc.append(f"{s['location']}\n", style=_hex(theme["HIGHLIGHT_LOCATION"]))
+            loc.append(f"{s['location']}\n", style="bold " + _hex(theme["HIGHLIGHT_LOCATION"]))
             loc.append(f"Day {w['day']}, " if w else "", style=_hex(theme["SYSTEM_COLOR"]))
             loc.append(s["time_label"], style=_hex(theme["HIGHLIGHT_TIME"]))
             if w and w.get("weather"):
-                loc.append(f"\n{w['weather']}", style="italic " + _hex(theme["SYSTEM_COLOR"]))
+                loc.append("\nWeather\n", style="bold " + _hex(theme["SYSTEM_COLOR"]))
+                loc.append(w["weather"], style=_hex(theme["TEXT_COLOR"]))
             if w:
-                loc.append("\n¤ ", style="bold " + _hex(theme["STATUS_LABEL_COLOR"]))
+                loc.append("\nCoin: ", style="bold " + _hex(theme["STATUS_LABEL_COLOR"]))
                 loc.append("—" if w.get("coin") is None else str(w["coin"]),
                            style=_hex(theme["HIGHLIGHT_ITEM"]))
                 if w.get("buffs"):
@@ -1528,7 +1463,9 @@ class GameApp(App):
                 rows.append((name, detail))
             if not rows:
                 return
-            add(Option(Text(label, style="bold " + _hex(theme["PROMPT_COLOR"])),
+            if pos > 0:  # a blank row sets this group apart from the one above it
+                add(Option(Text(""), disabled=True))
+            add(Option(Text(label.upper(), style="bold underline " + _hex(theme["PROMPT_COLOR"])),
                        disabled=True))
             for name, detail in rows:
                 oid = f"insp-{n}"
@@ -1545,14 +1482,32 @@ class GameApp(App):
         if n == 0:
             add(Option(Text("Nothing known yet.",
                             style=_hex(theme["SYSTEM_COLOR"])), disabled=True))
+        selected = self._inspect_by_name.get(self._inspected_name)
+        if selected:
+            self._show_inspect_detail(selected)
+        else:
+            self._inspected_name = ""
+            pane = self.query_one("#inspect-detail", Static)
+            pane.border_title = "Details"
+            pane.update("Click an underlined name or choose below.")
 
-    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        detail = self._inspect_map.get(event.option.id or "")
+    def _show_inspect_detail(self, oid: str, *, scroll: bool = False) -> None:
+        detail = self._inspect_map.get(oid)
         if detail is None:
             return
-        theme = self._pal()
-        self.query_one("#inspect-detail", Static).update(
-            Text(detail, style=_hex(theme["SYSTEM_COLOR"])))
+        self._inspected_name = next(name for name, value in self._inspect_by_name.items()
+                                    if value == oid)
+        text = Text(detail, style=_hex(self._pal()["TEXT_COLOR"]))
+        text.stylize("bold", 0, len(detail.split("\n", 1)[0]))
+        pane = self.query_one("#inspect-detail", Static)
+        pane.border_title = "Selected"
+        pane.update(text)
+        self.query_one("#inspect-list", OptionList).highlighted = self._inspect_index[oid]
+        if scroll:
+            pane.scroll_visible(top=True, animate=False)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self._show_inspect_detail(event.option.id or "", scroll=True)
 
     def action_inspect(self, name: str) -> None:
         """Clicking an underlined entity in the narrative opens it here: expand the
@@ -1561,25 +1516,23 @@ class GameApp(App):
         oid = self._inspect_by_name.get((name or "").lower())
         if not oid:
             return
+        if not self.query_one("#sidebar").display:
+            self.push_screen(ChoiceScreen(
+                name, "", Text(self._inspect_map[oid]), [("Close", "close")],
+                "vertical", None, lambda _choice: None,
+            ))
+            return
         try:
             card = self.query_one("#card-inspect", Collapsible)
-            ol = self.query_one("#inspect-list", OptionList)
-            detail_pane = self.query_one("#inspect-detail", Static)
         except Exception:
             return
         card.collapsed = False
-        idx = self._inspect_index.get(oid)
-        if idx is not None:
-            ol.highlighted = idx   # OptionList auto-scrolls the highlight into view
-        detail = self._inspect_map.get(oid)
-        if detail:
-            detail_pane.update(Text(detail, style=_hex(self._pal()["SYSTEM_COLOR"])))
+        self._show_inspect_detail(oid, scroll=True)
 
-    # ── scene state (sky / day / weather / purse / buffs / people / exits) ─────
+    # ── scene state (day / weather / purse / buffs / people / exits) ─────
     def set_world_state(self, scene: dict) -> None:
         """One dict from the driver per turn: day, hour, weather, coin, buffs,
-        people [(name, mood)…], exits [(direction, place)…], chapter (latest
-        journal title). Feeds the status bar and every sidebar card."""
+        people [(name, mood)…], and exits [(direction, place)…]."""
         self._world = dict(scene)
         self._from_thread(self._refresh_scene)
 
@@ -1588,7 +1541,7 @@ class GameApp(App):
         self._update_world_card()
         self._render_journal(self._quests)
 
-    # ── GameUIProtocol: journal card (Stage 5C) ─────────────────────────────────
+    # ── GameUIProtocol: quest card ──────────────────────────────────────────────
     def set_quests(self, quests) -> None:
         # quests: list[(title, detail)] of the player's active objectives.
         self._from_thread(self._render_journal, list(quests))
@@ -1601,9 +1554,6 @@ class GameApp(App):
             return
         theme = self._pal()
         t = Text()
-        chapter = (self._world or {}).get("chapter", "")
-        if chapter:
-            t.append(f"— {chapter} —\n\n", style="italic " + _hex(theme["SYSTEM_COLOR"]))
         if not quests:
             t.append("No active quests.", style=_hex(theme["SYSTEM_COLOR"]))
             card.update(t)
@@ -1612,7 +1562,9 @@ class GameApp(App):
             if i:
                 t.append("\n")
             t.append(f"▸ {title}\n", style="bold " + _hex(theme["HIGHLIGHT_INTERACT"]))
-            t.append(f"   {detail}", style=_hex(theme["SYSTEM_COLOR"]))
+            # Detail on its own line, no leading indent (the old 3-space indent read as a
+            # stray tab); muted so the bold title carries the eye.
+            t.append(f"{detail}", style=_hex(theme["SYSTEM_COLOR"]))
         card.update(t)
 
     # ── GameUIProtocol: transcript output ───────────────────────────────────────
@@ -1657,7 +1609,7 @@ class GameApp(App):
             lambda: (self._tw_final if self._tw_ending else self._live),
             dynamic=True,
         )
-        self._scroll_end(force=True)
+        self._scroll_end()
 
     def append_narrative_stream(self, delta) -> None:
         # Worker thread: just grow the accumulator the reveal item reads.
@@ -1764,13 +1716,22 @@ class GameApp(App):
             self._theme_name = name
             self._apply_theme_ui(name)
 
-    def show_new_game_form(self, templates, resolve) -> dict | None:
+    def show_new_game_form(self) -> dict | None:
         self.form_result = None
         self.form_ready.clear()
         self._from_thread(self.push_screen,
-                          NewGameScreen(templates, resolve, self._deliver_form))
+                          NewGameScreen(self._deliver_form))
         self.form_ready.wait()
         return self.form_result if self.running else None
+
+    def read_api_key(self) -> str | None:
+        self.form_result = None
+        self.form_ready.clear()
+        self._from_thread(self.push_screen, APIKeyScreen(self._deliver_form))
+        self.form_ready.wait()
+        result = self.form_result
+        self.form_result = None
+        return result["api_key"] if self.running and result is not None else None
 
     def _deliver_form(self, value) -> None:
         self.form_result = value
@@ -1958,6 +1919,7 @@ class GameApp(App):
         # *schedules* the removal, so mounting straight after it lets the pending
         # remove take the new buttons with it and the row ends up empty forever.
         row = self.query_one("#combat-actions", Horizontal)
+        self._layout_combat_actions()
         await row.remove_children()
         await row.mount_all([Button(lbl, id=f"cbt-{i}")
                              for i, (lbl, _v) in enumerate(options)])
@@ -1966,6 +1928,10 @@ class GameApp(App):
         buttons = list(self.query("#combat-actions Button"))
         if buttons:
             buttons[max(0, min(focus, len(buttons) - 1))].focus()
+
+    def _layout_combat_actions(self) -> None:
+        row = self.query_one("#combat-actions")
+        row.styles.grid_size_columns = min(4, max(1, (self.size.width - 8) // 18))
 
     def _deliver_combat(self, value) -> None:
         self.combat_choice = value
@@ -2061,6 +2027,13 @@ class GameApp(App):
 
     # ── input / shutdown handlers (UI thread) ──────────────────────────────────
     def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "cmd":
+            value = event.value.lower()
+            matches = [c for c in _COMMAND_COMPLETIONS if c.startswith(value)] \
+                if value.startswith("/") and not any(c.isspace() for c in value) else []
+            hint = self.query_one("#command-matches", Static)
+            hint.update("  ".join(matches) + "   Right arrow completes" if matches else "")
+            hint.display = bool(matches)
         # Typing any character while text is revealing skips the animation (the char
         # still lands in the box, so the player just keeps typing their command).
         if event.value and not self._reveal_idle.is_set():
@@ -2072,7 +2045,7 @@ class GameApp(App):
             self._deliver_combat_text(event.value.strip())
             event.stop()
             return
-        if not self.awaiting_input:
+        if event.input.id != "cmd" or not self.awaiting_input:
             return
         # Enter while text is still typing out = skip the reveal, not a (blank) submit.
         if not self._reveal_idle.is_set():
@@ -2089,6 +2062,8 @@ class GameApp(App):
         if value and (not self._hist or self._hist[-1] != value):
             self._hist.append(value)
         self._hist_i = None
+        self._hist_draft = ""
+        self.awaiting_input = False
         self.pending_input = value
         event.input.value = ""
         self.input_ready.set()
@@ -2134,7 +2109,9 @@ class GameApp(App):
                         i = buttons.index(self.focused)
                     except ValueError:
                         i = 0
-                    step = -1 if event.key in ("up", "left") else 1
+                    stride = (self.query_one("#combat-actions").styles.grid_size_columns
+                              if event.key in ("up", "down") else 1)
+                    step = -stride if event.key in ("up", "left") else stride
                     buttons[(i + step) % len(buttons)].focus()
                     event.stop()
                     return
@@ -2147,15 +2124,18 @@ class GameApp(App):
                 return
             if self.focused is inp:
                 if event.key == "up":
+                    if self._hist_i is None:
+                        self._hist_draft = inp.value
                     self._hist_i = (len(self._hist) - 1 if self._hist_i is None
                                     else max(0, self._hist_i - 1))
                 elif self._hist_i is None:
                     return
                 else:
                     self._hist_i += 1
-                    if self._hist_i >= len(self._hist):  # walked past newest → blank
+                    if self._hist_i >= len(self._hist):
                         self._hist_i = None
-                        inp.value = ""
+                        inp.value = self._hist_draft
+                        inp.cursor_position = len(inp.value)
                         event.stop()
                         return
                 inp.value = self._hist[self._hist_i]
@@ -2164,6 +2144,7 @@ class GameApp(App):
                 return
         # Esc mid-play opens the pause menu (driver maps PAUSE_SENTINEL → pause_menu).
         if event.key == "escape" and self.awaiting_input:
+            self.awaiting_input = False
             self.pending_input = PAUSE_SENTINEL
             self.input_ready.set()
             event.stop()
@@ -2176,6 +2157,8 @@ class GameApp(App):
         except Exception:
             pass
         self._update_statusbar()
+        if self.query("#combat-actions"):
+            self._layout_combat_actions()
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
         # Show a hand pointer over inspectable entities (spans carrying an `@click` meta).

@@ -1,3 +1,5 @@
+<!-- [TODO] Current-engine reference only. Do not wire into the target architecture. -->
+
 # a-paid-job
 order: sequence
 cues: hire, hired, take the job, take the work, work for, contract, commission, bounty, do it for pay, name your price, paying work, a job for you
