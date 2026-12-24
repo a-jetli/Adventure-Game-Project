@@ -11,6 +11,8 @@ from dotenv import dotenv_values
 from game import config, logs
 from game.engine import EngineState, PlayerCharacter, DEFAULT_SETTING, DEFAULT_TONE
 from game.game_logic import call_llm, campaign_system_prompt
+from game.driver import _resume_session
+from game.memory import CampaignStore
 from game.schema import LLMResponse
 from game.stats import SessionStats
 
@@ -22,13 +24,17 @@ class CampaignPreferenceTests(unittest.TestCase):
         chunks = []
         stats = SessionStats()
         response = LLMResponse(mode="narrate", narrative="Rain falls.")
-        completion = SimpleNamespace(usage=None, choices=[SimpleNamespace(
+        completion = SimpleNamespace(usage=SimpleNamespace(
+            prompt_tokens=100, completion_tokens=50,
+            completion_tokens_details=SimpleNamespace(reasoning_tokens=42),
+        ), choices=[SimpleNamespace(
             message=SimpleNamespace(parsed=response))])
 
         class Stream:
             def __enter__(self): return self
             def __exit__(self, *args): return False
             def __iter__(self):
+                yield SimpleNamespace(type="content.delta", parsed={"mode": "narrate"})
                 yield SimpleNamespace(type="content.delta", parsed={"mode": "narrate", "narrative": "Rain"})
                 yield SimpleNamespace(type="content.delta", parsed={"mode": "narrate", "narrative": "Rain falls."})
             def get_final_completion(self):
@@ -46,6 +52,8 @@ class CampaignPreferenceTests(unittest.TestCase):
         self.assertTrue(record.stream_requested)
         self.assertIsNotNone(record.first_narrative_ms)
         self.assertLessEqual(record.first_narrative_ms, record.latency_ms)
+        self.assertLessEqual(record.first_content_ms, record.first_narrative_ms)
+        self.assertEqual(record.reasoning_tokens, 42)
 
     def test_key_loading_and_private_env_updates(self):
         try:
@@ -116,6 +124,39 @@ class CampaignPreferenceTests(unittest.TestCase):
                 self.assertEqual(sent, build.call_args.args[0])
                 self.assertEqual(sent, campaign_system_prompt("rules", state.player))
                 self.assertEqual(sent.count("CAMPAIGN PREFERENCES"), 1)
+
+
+class CampaignResumeTests(unittest.TestCase):
+    def test_early_save_replays_only_last_turn_including_combat_aftermath(self):
+        state = EngineState(PlayerCharacter("Ada", "", ""))
+        state.session_turn = 2
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(logs, "SAVES_DIR", directory):
+                logs.save_game(state, [], "resume")
+                store = CampaignStore(logs._slot_path("resume"))
+                store.append_turn(1, "Look around.", "A quiet street.", {})
+                store.append_turn(
+                    2, "Protect Mara.", "You step between them. [No retreat.]", {},
+                    combat={"result": "victory", "log": ["The thief flees."]},
+                    aftermath="Mara thanks you.",
+                )
+                loaded, transcript = logs.load_game("resume")
+        ui, client = Mock(), Mock()
+        _resume_session(ui, client, loaded, transcript)
+        ui.add_narrative.assert_called_once_with(transcript[-1], instant=True)
+        recalled = ui.add_narrative.call_args.args[0]
+        self.assertIn("[No retreat.]", recalled)
+        self.assertIn("Combat: victory. The thief flees.", recalled)
+        self.assertIn("Aftermath: Mara thanks you.", recalled)
+        self.assertNotIn("A quiet street.", recalled)
+        self.assertEqual(client.mock_calls, [])
+
+    def test_save_without_source_turns_still_resumes(self):
+        ui, client = Mock(), Mock()
+        _resume_session(ui, client, EngineState(PlayerCharacter("Ada", "", "")), [])
+        ui.add_narrative.assert_not_called()
+        ui.add_panel.assert_called_once()
+        self.assertEqual(client.mock_calls, [])
 
 
 if __name__ == "__main__":

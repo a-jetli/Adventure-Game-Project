@@ -14,11 +14,53 @@ backward compatibility.
 from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
+import threading
 
 
 # get_input() returns this when the player presses Esc mid-play; the driver opens
 # the pause menu instead of quitting.
 PAUSE_SENTINEL = "\x00pause"
+
+
+class TurnCancelled(InterruptedError):
+    pass
+
+
+class CallControl:
+    """Cancellation belongs to one request, never the shared API client."""
+
+    def __init__(self):
+        self.cancelled = threading.Event()
+        self._lock = threading.Lock()
+        self._stream = None
+
+    def check(self):
+        if self.cancelled.is_set():
+            raise TurnCancelled("request cancelled")
+
+    def bind(self, stream):
+        with self._lock:
+            self._stream = stream
+        if self.cancelled.is_set():
+            self.cancel()
+
+    def unbind(self):
+        with self._lock:
+            self._stream = None
+
+    def cancel(self):
+        self.cancelled.set()
+        with self._lock:
+            stream = self._stream
+            self._stream = None
+        if stream is not None:
+            # Closing a socket must not block Textual's event loop.
+            def close():
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            threading.Thread(target=close, daemon=True).start()
 
 
 @runtime_checkable
@@ -56,6 +98,12 @@ class GameUIProtocol(Protocol):
     def begin_narrative_stream(self) -> None: ...
     def append_narrative_stream(self, delta: str) -> None: ...
     def end_narrative_stream(self, final_text: str, area_intro: bool = False) -> None: ...
+    def discard_narrative_stream(self) -> None: ...
+    def restore_input(self, text: str) -> None: ...
+    def begin_call(self, control: CallControl, read_command) -> None: ...
+    def end_call(self, control: CallControl) -> None: ...
+    def begin_turn(self) -> None: ...
+    def end_turn(self, committed: bool) -> None: ...
 
     # ── loading indicator ──────────────────────────────────────────────────────
     def start_loading(self) -> None: ...

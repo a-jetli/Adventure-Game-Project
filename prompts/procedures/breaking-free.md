@@ -1,4 +1,4 @@
-<!-- [TODO] Current-engine reference only. Do not wire into the target architecture. -->
+<!-- [TODO] Disconnected reference material. The current game does not load this file. -->
 
 # breaking-free
 order: sequence

@@ -19,7 +19,8 @@ API_KEY = None
 BASE_URL = None
 MODEL_NARRATIVE = "gpt-6-luna"
 MODEL_SUMMARY = "gpt-6-luna"
-REASONING_EFFORT = "medium"
+WORLD_REVIEWS = True
+REASONING_EFFORT = "low"
 UI_THEME = "dark"
 # Player-arranged sidebar card order (comma list of card ids); "" = the default.
 UI_SIDEBAR_ORDER = ""
@@ -31,9 +32,12 @@ UI_MAX_FPS = 120
 # Typewriter pace for all prose, in characters per second. 0 = instant. Also
 # switchable in-game from Settings → Text speed.
 UI_TYPEWRITER_CPS = 80
+REQUEST_TIMEOUT_SECONDS = 60.0
+TURN_WAIT_SECONDS = 90.0
 
 
 def _read_env():
+    global WORLD_REVIEWS
     global API_KEY, BASE_URL, MODEL_NARRATIVE, MODEL_SUMMARY, REASONING_EFFORT, UI_THEME
     global UI_MAX_FPS, UI_TYPEWRITER_CPS, UI_SIDEBAR_ORDER
     API_KEY = None
@@ -45,7 +49,8 @@ def _read_env():
     BASE_URL = os.getenv("LLM_BASE_URL") or None
     MODEL_NARRATIVE = os.getenv("MODEL_NARRATIVE", "gpt-6-luna")
     MODEL_SUMMARY = os.getenv("MODEL_SUMMARY", "gpt-6-luna")
-    REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT", "medium")
+    WORLD_REVIEWS = os.getenv("WORLD_REVIEWS", "1").strip().lower() in {"1", "true", "yes", "on"}
+    REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT", "low")
     UI_THEME = os.getenv("UI_THEME", "dark")
     UI_SIDEBAR_ORDER = os.getenv("UI_SIDEBAR_ORDER", "")
     try:
@@ -94,7 +99,7 @@ def reasoning_kwargs(effort: str | None = None) -> dict:
 def make_client(api_key: str | None = None, base_url: str | None = None) -> OpenAI:
     """An OpenAI-SDK client pointed at the configured provider. Optional
     overrides let a caller build a client before .env is reloaded."""
-    kwargs = {"api_key": api_key or API_KEY}
+    kwargs = {"api_key": api_key or API_KEY, "timeout": REQUEST_TIMEOUT_SECONDS, "max_retries": 0}
     bu = base_url if base_url is not None else BASE_URL
     if bu:
         kwargs["base_url"] = bu
@@ -109,7 +114,7 @@ PROVIDER_PRESETS = {
         "LLM_BASE_URL": "",
         "MODEL_NARRATIVE": "gpt-6-luna",
         "MODEL_SUMMARY": "gpt-6-luna",
-        "LLM_REASONING_EFFORT": "medium",
+        "LLM_REASONING_EFFORT": "low",
     },
     "gemini": {
         "label": "Google Gemini",

@@ -85,11 +85,21 @@ When unsummarized history exceeds 30 turns, the engine queues the oldest 15. One
 
 Until acceptance, those turns remain eligible for the recent transcript, subject to the prompt budget. After three unsuccessful worker attempts, the engine creates a basic event from source excerpts. The original turns remain stored in either case.
 
+### Encounter history
+
+The game records visits, physical meetings and acquisitions as they happen. The narrator can see first and last encounters and the last confirmed place. A remote call does not count as a meeting. Existing saves start recording encounters on the next completed turn. Earlier turns remain searchable.
+
+## World reviews
+
+`WORLD_REVIEWS=1` enables background world reviews by default. Every 10 completed turns, a review runs only if relevant state changed and the campaign has unresolved matters and eligible offscreen subjects.
+
+Reviews use `MODEL_SUMMARY`, which can incur extra charges, and a failed review may retry. Python checks each background proposal, stores at most two hidden plans or developments, and makes no direct mechanical changes. Set `WORLD_REVIEWS=0` and restart to disable reviews. Story summaries will continue.
+
 ## Context injection to the LLM
 
 Each narrator call gets the system rules, a compact event and story arc index, recent turns in chronological order, current engine state, local world records, selected older memories, and the player's input.
 
-Location IDs and connections identify local information. When the player uses an established name or alias, the engine includes linked records automatically. Broader word search happens when the LLM privately requests more information. It can request entities, events, arcs, or source excerpts before one final response. Its instructions encourage a lookup when an established detail could affect the turn, rather than guessing or avoiding that part of the story.
+Location IDs and connections identify local information. The first narrator call also includes relevant carried items. When the player uses an established name or alias, the engine includes linked records automatically. Broader word search happens when the LLM privately requests more information. It can request entities, events, arcs, or source excerpts before one final response. Its instructions encourage a lookup when an established detail could affect the turn, rather than guessing or avoiding that part of the story.
 
 The input ceiling is an estimated 64,000 tokens, including 3,200 reserved for headroom, to limit per-turn cost and latency. Sections have their own allowances; excess text is dropped or shortened for that call, not deleted from the save. The second call uses the same ceiling. Change `INPUT_CEILING`, `SAFETY_HEADROOM`, and the relevant section budgets in `game/packet.py`, then restart. Keep the chosen model's input and output limits in mind. Unused space stays empty.
 
@@ -102,11 +112,12 @@ The input ceiling is an estimated 64,000 tokens, including 3,200 reserved for he
 | `game/schema.py` | Structured responses and memory proposals |
 | `game/session.py` | One live campaign and acceptance of background results |
 | `game/memory.py` | Database records, lookups, saved jobs, and worker calls |
+| `game/encounters.py`, `game/world.py` | Encounter history and background world reviews |
 | `game/packet.py` | Prompt layout and size limits |
 
 Saves live in `data/campaigns/`, readable exports in `data/exports/`, and optional diagnostics in `data/diagnostics/`. `GAME_DATA_DIR` changes that root. SQLite is authoritative; editing a Markdown export does not change a save. Run only one game process against a given campaign file.
 
-The engine saves a completed turn, state changes, and accepted memory records together. A failed save restores the previous state, although narration that already streamed cannot be retracted. Memory is not a guarantee of perfect continuity: a model can omit a detail or misread a record.
+The engine saves a completed turn, state changes, and accepted memory records together. Mechanical `/use` and `/equip` commands save immediately. A failed save restores the previous state, although narration that already streamed cannot be retracted. Memory is not a guarantee of perfect continuity: a model can omit a detail or misread a record.
 
 
 ## Run it
@@ -131,7 +142,8 @@ The game does not include API access or credits. First launch offers provider se
 - `LLM_API_KEY`: your provider's key. `OPENAI_API_KEY` is also supported.
 - `LLM_BASE_URL`: leave blank for OpenAI, or set your provider's OpenAI-compatible endpoint.
 - `MODEL_NARRATIVE` and `MODEL_SUMMARY`: model names available through that provider.
-- `LLM_REASONING_EFFORT`: leave empty if the provider does not support this option.
+- `LLM_REASONING_EFFORT`: defaults to `low`; leave empty if the provider does not support this option.
+- `WORLD_REVIEWS`: defaults to `1`; set `0` and restart to disable background world reviews without affecting summaries.
 
 Your provider and models must support the structured responses the game uses; an OpenAI-compatible URL alone does not guarantee compatibility. A local model still needs a compatible server. You are responsible for any provider charges.
 
@@ -141,4 +153,4 @@ New game opens a free-text form for your name, background, setting, tone, and ex
 
 Use `/tutorial` for an introduction and `/help` for commands. `/inventory`, `/people`, `/quests`, and `/chronicle` show what the campaign has recorded.
 
-Type `/` to see matching commands; Right Arrow accepts the inline completion. Click an underlined name to read its description in Inspect, below World. Use your terminal's font or zoom settings to enlarge the interface.
+Type `/` to see matching commands; Right Arrow accepts the inline completion. Click an underlined name to read its description and nicknames in Inspect, below World. Use your terminal's font or zoom settings to enlarge the interface.

@@ -1,5 +1,7 @@
 from dataclasses import dataclass, field
 
+from game.identity import normalize_alias
+
 
 # How many combat rounds a consumable buff lasts when applied.
 DEFAULT_BUFF_ROUNDS = 3
@@ -106,6 +108,7 @@ class NPCRecord:
     # Each tie: {"other_id": str, "word": str, "note": str}.
     ties: list[dict] = field(default_factory=list)
     last_seen_turn: int = 0
+    aliases: list[str] = field(default_factory=list)
 
     @property
     def label(self) -> str:
@@ -138,7 +141,7 @@ class Advancement:
       skill      — something they got better at ("Steady hands")
       reputation — how the world knows them ("Known in the Ashfall quarter")
       mark       — what it cost them: a scar, a limp, a fear ("Wary of deep water")
-    They colour narration, ride on the character sheet, and travel between campaigns.
+    They inform narration and appear on the character sheet.
     """
     kind: str  # "skill" | "reputation" | "mark"
     name: str
@@ -195,13 +198,7 @@ class Rumor:
 
 @dataclass
 class Front:
-    """A slow-burning threat or opportunity the world runs BY ITSELF - the world
-    tick's long game. Built only from what play has already created (emergent, never
-    seeded), it advances in steps while the player is elsewhere, and every advance
-    must plant one VISIBLE sign in the world as a world fact - which is the only way
-    a front ever reaches the player. No prompt line, no ledger view, no banner: the
-    player discovers a front by noticing the world changing, which is the point.
-    At FRONT_CLIMAX steps it must come due or abate."""
+    """Previous campaign records retained for save compatibility and recall."""
     id: str
     title: str
     agenda: str = ""          # what it is moving toward if nobody stops it
@@ -327,9 +324,8 @@ class EngineState:
     }
 
     def set_time_to_label(self, label: str):
-        """Jump the clock *forward* to the start of a named time of day (waiting until
-        morning, sleeping through to night). No-op for an unknown label."""
-        target = self._LABEL_START_HOUR.get((label or "").strip().lower())
+        """Jump forward to a time label or HH:MM. Unknown values leave it unchanged."""
+        target = self._time_target_hour(label)
         if target is None:
             return
         delta = (target - self.time_of_day) % 24.0   # always move forward to next occurrence
@@ -338,13 +334,29 @@ class EngineState:
             self.day += 1   # slept/waited through midnight
         self.time_of_day = t % 24.0
 
+    def _time_target_hour(self, label: str | None) -> float | None:
+        value = (label or "").strip().lower()
+        if len(value) == 5 and value[2] == ":" and value[:2].isdigit() and value[3:].isdigit():
+            hour, minute = int(value[:2]), int(value[3:])
+            if hour < 24 and minute < 60:
+                return hour + minute / 60
+        return self._LABEL_START_HOUR.get(value)
+
     def apply_state_changes(self, changes, counts_as_turn: bool = True):
+        purchase_cost = sum(p.cost for p in changes.purchases)
+        if changes.purchases and changes.coin_delta:
+            raise ValueError("purchase cost replaces coin_delta; do not charge twice")
+        if purchase_cost > (self.coin or 0):
+            raise ValueError("insufficient funds for purchase")
+        moved_from: str | None = None
         if changes.location:
             prev_location = self.location
             self.location = changes.location
+            if normalize_alias(prev_location) != normalize_alias(changes.location):
+                moved_from = normalize_alias(prev_location)
             self.active_npc = None
             self.npc_idle_turns = 0
-            if changes.location_is_new:
+            if changes.location not in self.visited_locations:
                 self.visited_locations.append(changes.location)
             if changes.location_type:
                 self.location_types[changes.location] = changes.location_type
@@ -366,6 +378,11 @@ class EngineState:
 
         # inventory updates
         inv = changes.inventory
+        if changes.purchases:
+            inv = inv.model_copy(update={
+                n: getattr(inv, n) + [item for p in changes.purchases for item in getattr(p.inventory, n)]
+                for n in type(inv).model_fields
+            })
         for w in inv.weapons_add:
             weapon = WeaponData(name=w.name, damage_range=w.damage_range, description=w.description)
             self.weapons.append(weapon)
@@ -385,27 +402,61 @@ class EngineState:
             self.consumables.append(ConsumableData(name=c.name, effect=c.effect, description=c.description))
         self.consumables = [c for c in self.consumables if c.name not in inv.consumables_remove]
 
+        # Removal and addition of the same name replaces an item, such as an edited
+        # notebook. Remove the old version first, not the newly written one.
+        replaced = set(inv.trinkets_remove) | {t.name for t in inv.trinkets_add}
+        self.trinkets = [t for t in self.trinkets if t.name not in replaced]
         for t in inv.trinkets_add:
             self.trinkets.append(TrinketData(name=t.name, description=t.description,
                                              text=getattr(t, "text", "") or ""))
-        self.trinkets = [t for t in self.trinkets if t.name not in inv.trinkets_remove]
 
         # Add or update each NPC. The model refers to an NPC by a fixed id; we look
         # that id up (creating the record if it's new), fill in any fields it sent,
-        # and add any new fact to keep. We stamp last_seen_turn on every NPC named
-        # this turn.
+        # and stamp last_seen_turn only for physically present encounters.
+        turn_number = self.session_turn + (1 if counts_as_turn else 0)
+        present_npcs: list[str] = []
         for upd in changes.npcs:
+            clean_name = _clean_npc_name(upd.name, upd.id)
             rec = self.npcs.get(upd.id)
             if rec is None:
-                rec = NPCRecord(id=upd.id, name=_clean_npc_name(upd.name, upd.id))
+                lookup_keys = (
+                    {normalize_alias(clean_name)}
+                    if clean_name
+                    else {k for k in (normalize_alias(upd.id), normalize_alias(upd.id.replace("-", " "))) if k}
+                )
+                if lookup_keys:
+                    matching = [
+                        npc for npc in self.npcs.values()
+                        if lookup_keys & {
+                            k for k in (normalize_alias(npc.name), *(normalize_alias(a) for a in npc.aliases))
+                            if k
+                        }
+                    ]
+                    if len(matching) > 1:
+                        raise ValueError("NPC name is ambiguous; reuse its existing ID")
+                    if matching:
+                        rec = matching[0]
+            if rec is None:
+                rec = NPCRecord(id=upd.id, name=clean_name)
                 self.npcs[upd.id] = rec
-            clean_name = _clean_npc_name(upd.name, upd.id)
-            if clean_name:
+            if clean_name and normalize_alias(clean_name) not in {normalize_alias(a) for a in rec.aliases}:
                 rec.name = clean_name
+            for alias in upd.aliases:
+                if any(npc.id != rec.id and normalize_alias(alias) in
+                       {normalize_alias(npc.name), *(normalize_alias(a) for a in npc.aliases)}
+                       for npc in self.npcs.values()):
+                    raise ValueError("nickname already identifies another person")
+                if normalize_alias(alias) not in {normalize_alias(rec.name), *(normalize_alias(a) for a in rec.aliases)}:
+                    rec.aliases.append(alias.strip())
             if upd.role:
                 rec.role = upd.role
             if upd.location is not None:
                 rec.location = upd.location
+            elif upd.present and normalize_alias(self.location) not in ("", "unknown") and (
+                normalize_alias(rec.location or "") in ("", "unknown")
+                or (moved_from is not None and normalize_alias(rec.location or "") == moved_from)
+            ):
+                rec.location = self.location
             if upd.description:
                 rec.description = upd.description
             if upd.voice:
@@ -419,7 +470,7 @@ class EngineState:
             # into a web), no self-ties, and the same pair+word updates in place.
             tie_to = (upd.tie_to or "").strip()
             tie_word = (upd.tie_word or "").strip().lower()
-            if (tie_to and tie_word and tie_to != upd.id and tie_to in self.npcs
+            if (tie_to and tie_word and tie_to != rec.id and tie_to in self.npcs
                     and len(rec.ties) < 6):
                 existing_tie = next((t for t in rec.ties
                                      if t["other_id"] == tie_to and t["word"] == tie_word),
@@ -429,15 +480,17 @@ class EngineState:
                     rec.ties.append({"other_id": tie_to, "word": tie_word, "note": note})
                 elif note:
                     existing_tie["note"] = note
-            rec.last_seen_turn = self.session_turn
+            if upd.present:
+                rec.last_seen_turn = turn_number
+                present_npcs.append(rec.id)
 
 
 
         if changes.hp_delta:
             self.hp = max(0, min(self.max_hp, self.hp + changes.hp_delta))
 
-        if changes.coin_delta:
-            self.coin = max(0, (self.coin or 0) + changes.coin_delta)
+        if changes.coin_delta or purchase_cost:
+            self.coin = max(0, (self.coin or 0) + changes.coin_delta - purchase_cost)
 
         if changes.weather:
             self.weather = changes.weather.strip()
@@ -509,7 +562,7 @@ class EngineState:
         if counts_as_turn:
             if changes.advance_days > 0:
                 self.day += changes.advance_days
-                target = self._LABEL_START_HOUR.get((changes.set_time_of_day or "").strip().lower())
+                target = self._time_target_hour(changes.set_time_of_day)
                 if target is not None:
                     self.time_of_day = target
             elif getattr(changes, "set_time_of_day", None):
@@ -518,9 +571,8 @@ class EngineState:
                 self.advance_time(changes.action_type)
             self.session_turn += 1
 
-        present = [u.id for u in changes.npcs if u.present]
-        if present:
-            self.active_npc = present[-1]
+        if present_npcs:
+            self.active_npc = present_npcs[-1]
             self.npc_idle_turns = 0
         elif self.active_npc:
             self.npc_idle_turns += 1
@@ -535,55 +587,6 @@ class EngineState:
             if (self.pending_advancement
                     and self.session_turn - self.pending_advancement_turn > 5):
                 self.pending_advancement = None
-
-    def apply_character_sheet(self, sheet: dict):
-        """Start this state from an imported character sheet (a parsed dict from
-        `logs.parse_character_sheet`): vitality, purse, and gear, honoring the
-        sheet's equipped picks. Identity fields (name/background/tone) live on
-        PlayerCharacter and are applied at creation, and nothing of the old
-        world comes along — a new campaign starts clean."""
-        if sheet.get("max_hp"):
-            self.max_hp = self.hp = max(1, int(sheet["max_hp"]))
-        if sheet.get("coin") is not None:
-            self.coin = max(0, int(sheet["coin"]))
-        self.weapons = [WeaponData(w["name"], max(1, int(w["damage_range"])),
-                                   w.get("description", ""))
-                        for w in sheet.get("weapons", [])]
-        self.armor = [ArmorData(a["name"], max(0, int(a["armor_value"])),
-                                a.get("description", ""))
-                      for a in sheet.get("armor", [])]
-        self.consumables = [ConsumableData(c["name"], c.get("effect", ""),
-                                           c.get("description", ""))
-                            for c in sheet.get("consumables", [])]
-        self.trinkets = [TrinketData(t["name"], t.get("description", ""))
-                         for t in sheet.get("trinkets", [])]
-        # What they earned travels with them — the same reason gear and purse do. The
-        # world is left behind; the character is not.
-        for a in sheet.get("advancements", []):
-            self.add_advancement(a.get("kind", ""), a.get("name", ""),
-                                 a.get("description", ""))
-        self.pending_advancement = None
-        # What they learned to do travels too. Re-granting up to the sheet's level keeps
-        # the engine's formula the only thing that sizes the reserve, so a hand-edited
-        # sheet can't hand itself a bigger pool than its level earns.
-        for c in sheet.get("capabilities", []):
-            for _ in range(max(1, int(c.get("level", 1) or 1))):
-                self.grant_capability(c.get("name", ""), c.get("description", ""),
-                                      bool(c.get("drains", False)),
-                                      honor_cooldown=False)
-
-        def pick(items, wanted, best):
-            for it in items:
-                if wanted and it.name.lower() == (wanted or "").lower():
-                    return it
-            return max(items, key=best) if items else None
-
-        w = pick(self.weapons, sheet.get("equipped_weapon"), lambda i: i.damage_range)
-        if w:
-            self.equipped_weapon = w
-        a = pick(self.armor, sheet.get("equipped_armor"), lambda i: i.armor_value)
-        if a:
-            self.equipped_armor = a
 
     # ── consumable effects / buffs ─────────────────────────────────────────────
 
@@ -821,20 +824,6 @@ class EngineState:
         existing.charges = min(existing.max_charges, existing.charges + max(0, gained))
         return True
 
-    # Fronts: few, slow, and engine-paced - a front that moves every tick is just
-    # a plot; one that moves every ten-plus turns is weather. All three numbers
-    # are enforced in apply (the tick model is merely told them).
-    MAX_FRONTS = 3               # live at once
-    FRONT_COOLDOWN_TURNS = 10    # a front may move at most this often
-    FRONT_CLIMAX = 4             # steps; at this many it must come due or abate
-
-    def live_fronts(self) -> list["Front"]:
-        return [f for f in self.fronts if not f.resolved]
-
-    def find_front(self, front_id: str) -> "Front | None":
-        key = (front_id or "").strip().lower()
-        return next((f for f in self.fronts if f.id == key), None)
-
     # Rumors: enough open at once to feel like a living grapevine, few enough
     # that each can matter. Resolved ones are history and get trimmed.
     MAX_OPEN_RUMORS = 12
@@ -998,6 +987,7 @@ class EngineState:
 
     def to_prompt_string(self) -> str:
         time_label = self._time_label()
+        clock_minutes = round(self.time_of_day * 60) % (24 * 60)
         conditions_line = ""
         if self.conditions:
             conditions_line = ("\nRIDING ON THEM (conditions - true until ended; weave them "
@@ -1007,7 +997,7 @@ class EngineState:
 WORLD / SETTING: {self.player.setting or DEFAULT_SETTING}
 LOCATION: {self.location}
 ACTIVE NPC: {self._active_npc_name()}
-TIME: {time_label} (day {self.day}, {self.season_label()})
+TIME: {clock_minutes // 60:02d}:{clock_minutes % 60:02d}, {time_label} (day {self.day}, {self.season_label()})
 WEATHER: {self.weather or "not established yet"}
 HP: {self.hp}/{self.max_hp}
 COIN: {self.coin if self.coin is not None else "not tracked yet — when money first matters, establish a fitting purse with coin_delta"}
@@ -1015,7 +1005,7 @@ EQUIPPED: {self.equipped_weapon.name} (1-{self.equipped_weapon.damage_range} dmg
 INVENTORY: {self._inventory_string()}
 ACTIVE EFFECTS: {self._effects_string()}
 EARNED (permanent — let these colour how they act and how people treat them): {self._advancements_string()}
-CAN DO (established by the story; what they may credibly attempt, and anything not here they cannot): {self._capabilities_string()}
+CAN DO (registered special capabilities; ordinary actions need no entry): {self._capabilities_string()}
 ACTIVE QUESTS: {self._quests_string()}
 PLAYER'S CHOSEN TONE: {self.player.tone or DEFAULT_TONE}
 CAMPAIGN NOTES: {self.player.notes or "none"}

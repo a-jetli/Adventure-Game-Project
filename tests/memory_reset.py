@@ -163,7 +163,7 @@ class FreshSaveTests(unittest.TestCase):
                     store = CampaignStore(logs._slot_path(slot))
                     self.assertIn("promised a room", handle_local_command("chronicle", state, store))
                 sheet = logs.format_character_sheet(state, store.known_facts())
-                self.assertFalse((Path(logs.CHARACTERS_DIR) / "ada.md").exists())
+                self.assertFalse((Path(logs.EXPORTS_DIR) / "characters").exists())
                 self.assertIn("promised a room", sheet)
                 self.assertNotIn("SECRET", sheet)
         finally:

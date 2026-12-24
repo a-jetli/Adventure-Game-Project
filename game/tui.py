@@ -19,6 +19,7 @@ import os
 import re
 import threading
 import traceback
+from game.uikit import CallControl
 
 from rich import box
 from rich.panel import Panel
@@ -38,6 +39,7 @@ from textual.widgets.option_list import Option
 
 from game import config, palette
 from game import highlight
+from game.identity import normalize_alias
 from game.uikit import PAUSE_SENTINEL
 
 
@@ -78,7 +80,7 @@ _COMMAND_COMPLETIONS = (
     "/theme", "/time", "/tutorial", "/inventory", "/map", "/hp", "/people",
     "/quests", "/rumors", "/read", "/save", "/load", "/sheet", "/help",
     "/weather", "/coin", "/location", "/chronicle", "/use", "/equip",
-    "/settings", "/quit",
+    "/settings", "/quit", "/cancel",
 )
 
 # Keyboard tips shown under the command crib — the footer row used to carry
@@ -331,6 +333,12 @@ def _theme_from_palette(name: str, d: dict) -> Theme:
             "link-style-hover": "bold",
         },
     )
+
+
+class GameInput(Input):
+    """Keep native editing and handle Option+Delete in extended-key terminals."""
+
+    BINDINGS = [Binding("alt+backspace", "delete_left_word", show=False)]
 
 
 class _Reveal:
@@ -795,6 +803,10 @@ class GameApp(App):
         self.combat_options: list[tuple[str, str]] = []
         self._combat_snapshot: dict | None = None
         self.awaiting_input = False
+        self._active_call: CallControl | None = None
+        self._read_command = None
+        self._turn_checkpoint: list[tuple] | None = None
+        self.turn_cancelled = False
         # Input history: up/down in the command box recalls earlier inputs.
         self._hist: list[str] = []
         self._hist_i: int | None = None
@@ -809,6 +821,7 @@ class GameApp(App):
         self.known_items: list[str] = []
         self.known_descriptors: list[str] = []
         self.known_npcs: list[str] = []
+        self.npc_aliases: dict[str, str] = {}
         self.entity_info: dict[str, str] = {}
         self._status: dict | None = None
         # Scene payload for the sidebar (day/weather/coin/buffs/people/exits/
@@ -822,6 +835,7 @@ class GameApp(App):
         self._pointer_clickable = False
         self._inspect_map: dict[str, str] = {}      # OptionList id -> detail text
         self._inspect_by_name: dict[str, str] = {}  # lower name -> OptionList id
+        self._inspect_display: dict[str, str] = {}  # OptionList id -> canonical display name
         self._inspect_index: dict[str, str] = {}    # OptionList id -> list position
         self._inspected_name = ""
         # ── HP-bar drain: on damage the bar blinks once (brightens then dims) and
@@ -900,11 +914,11 @@ class GameApp(App):
                 pass
             # The freeform box: combat keeps a text prompt, because "type anything" has
             # to survive a fight. Hidden until [Act] is pressed.
-            yield Input(placeholder="describe what you do…", id="combat-input")
+            yield GameInput(placeholder="describe what you do…", id="combat-input")
         # No Footer row: that line belongs to the story. The bindings it used to
         # advertise live in the Commands & tips card instead (owner call 2026-07-16).
         yield Static("", id="command-matches", markup=False)
-        yield Input(placeholder="What do you do? Type / for commands.", id="cmd",
+        yield GameInput(placeholder="What do you do? Type / for commands.", id="cmd",
                     suggester=SuggestFromList(_COMMAND_COMPLETIONS, case_sensitive=False))
 
     def on_mount(self) -> None:
@@ -1024,6 +1038,9 @@ class GameApp(App):
         # typed /quit & /exit showed the save line but never called self.exit().)
         if not self.running and getattr(fn, "__func__", None) is not GameApp._quit_app:
             return
+        if threading.get_ident() == self._thread_id:
+            fn(*args)
+            return
         try:
             self.call_from_thread(fn, *args)
         except Exception:
@@ -1040,8 +1057,9 @@ class GameApp(App):
         for start, end, role, key in highlight.compute_highlight_spans(
             text, player_name=self.player_name, locations=self.known_locations,
             items=self.known_items, descriptors=self.known_descriptors, npcs=self.known_npcs,
+            npc_aliases=self.npc_aliases,
         ):
-            if start in claimed:  # first span to claim a position wins (pygame precedence)
+            if not claimed.isdisjoint(range(start, end)):  # first span to claim a position wins
                 continue
             color = _hex(theme[_ROLE_KEY[role]])
             # An entity we have an Inspect entry for becomes clickable: underline marks it
@@ -1113,6 +1131,8 @@ class GameApp(App):
     _MAX_BLOCKS = 300
 
     def _trim_transcript(self) -> None:
+        if self._turn_checkpoint is not None:
+            return  # Keep the rollback boundary until the turn is saved.
         over = len(self._blocks) - self._MAX_BLOCKS
         if over <= 0:
             return
@@ -1225,10 +1245,14 @@ class GameApp(App):
         self.known_items = items
         self.known_descriptors = highlight.extract_location_descriptors(locations)
         self.known_npcs = npcs or []
+        self.npc_aliases = {}
         self.entity_info = {k.lower(): v for k, v in (info or {}).items()}
         self._from_thread(self._refresh_inspect)
         self._from_thread(self._update_title)
         self._from_thread(self._update_statusbar)  # the bar shows the player's name
+
+    def set_npc_aliases(self, aliases: dict[str, str] | None = None) -> None:
+        self.npc_aliases = dict(aliases or {})
 
     def set_status(self, hp, max_hp, location, time_label, weapon, armor) -> None:
         prev = self._status
@@ -1315,7 +1339,7 @@ class GameApp(App):
         """The top strip only (the World card has its own renderer — the HP drain
         animation repaints this at 120Hz and mustn't drag the sidebar with it).
         Segments drop progressively on narrow windows: buffs, then gear, then
-        purse, then the day — name/HP/location always stay."""
+        purse, then the day. HP and location always stay."""
         s = self._status
         if not s:
             return
@@ -1332,8 +1356,6 @@ class GameApp(App):
 
         day_txt = f"Day {w['day']}, {s['time_label']}" if w.get("day") else s["time_label"]
         segments = [  # (drop_order, [(text, style), …]) — higher numbers drop first
-            (0, [(self.player_name, "bold " + _hex(theme["HIGHLIGHT_NAME"]))]
-                if self.player_name else []),
             (0, [("HP ", label), (f"[{bar}] {disp_pct}%", _hex(fill))]),
             (0, [("◆ ", "bold " + label), (s["location"], _hex(theme["HIGHLIGHT_LOCATION"]))]),
             (1, [(day_txt, _hex(theme["HIGHLIGHT_TIME"]))]),
@@ -1437,6 +1459,7 @@ class GameApp(App):
         ol.clear_options()
         self._inspect_map.clear()
         self._inspect_by_name.clear()
+        self._inspect_display.clear()
         self._inspect_index.clear()
         theme = self._pal()
         n = 0
@@ -1471,6 +1494,7 @@ class GameApp(App):
                 oid = f"insp-{n}"
                 self._inspect_map[oid] = detail
                 self._inspect_by_name[name.lower()] = oid
+                self._inspect_display[oid] = name
                 self._inspect_index[oid] = add(
                     Option(Text(f"  {name}", style=_hex(theme[role_key])), id=oid))
                 n += 1
@@ -1495,8 +1519,7 @@ class GameApp(App):
         detail = self._inspect_map.get(oid)
         if detail is None:
             return
-        self._inspected_name = next(name for name, value in self._inspect_by_name.items()
-                                    if value == oid)
+        self._inspected_name = self._inspect_display[oid].lower()
         text = Text(detail, style=_hex(self._pal()["TEXT_COLOR"]))
         text.stylize("bold", 0, len(detail.split("\n", 1)[0]))
         pane = self.query_one("#inspect-detail", Static)
@@ -1509,16 +1532,28 @@ class GameApp(App):
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         self._show_inspect_detail(event.option.id or "", scroll=True)
 
+    def _resolve_inspect_key(self, name: str) -> str:
+        raw = (name or "").strip().lower()
+        if raw in self._inspect_by_name:
+            return raw
+        key = normalize_alias(name or "")
+        if key:
+            for alias, canonical in self.npc_aliases.items():
+                if normalize_alias(alias) == key:
+                    return canonical.lower()
+        return raw
+
     def action_inspect(self, name: str) -> None:
         """Clicking an underlined entity in the narrative opens it here: expand the
         Inspect card, highlight that row, and show its detail. (No-op for a name we
         have no Inspect entry for — the span wouldn't have been clickable anyway.)"""
-        oid = self._inspect_by_name.get((name or "").lower())
+        oid = self._inspect_by_name.get(self._resolve_inspect_key(name))
         if not oid:
             return
         if not self.query_one("#sidebar").display:
             self.push_screen(ChoiceScreen(
-                name, "", Text(self._inspect_map[oid]), [("Close", "close")],
+                self._inspect_display.get(oid, name), "",
+                Text(self._inspect_map[oid]), [("Close", "close")],
                 "vertical", None, lambda _choice: None,
             ))
             return
@@ -1624,6 +1659,74 @@ class GameApp(App):
         if self._stream_item is not None:
             self._stream_item.ended = True
             self._stream_item = None
+
+    def discard_narrative_stream(self) -> None:
+        self._from_thread(self._discard_stream)
+
+    def _discard_stream(self) -> None:
+        item = self._stream_item
+        if item is not None:
+            item.done = True
+            if item in self._reveal_queue:
+                self._reveal_queue.remove(item)
+            item.widget.remove()
+            self._stream_item = None
+        self._live = ""
+        self._tw_final = None
+        self._tw_ending = False
+
+    def restore_input(self, text: str) -> None:
+        self._from_thread(self._restore_input, text)
+
+    def _restore_input(self, text: str) -> None:
+        field = self.query_one("#cmd", Input)
+        if not field.value:
+            field.value = text
+            field.cursor_position = len(text)
+
+    def begin_call(self, control: CallControl, read_command) -> None:
+        self._from_thread(self._set_call, control, read_command)
+
+    def _set_call(self, control, read_command) -> None:
+        self._active_call = control
+        self._read_command = read_command
+
+    def end_call(self, control: CallControl) -> None:
+        self._from_thread(self._end_call, control)
+
+    def _end_call(self, control) -> None:
+        if self._active_call is control:
+            if self._turn_checkpoint is not None and control.cancelled.is_set():
+                self.turn_cancelled = True
+            self._set_call(None, None)
+
+    def begin_turn(self) -> None:
+        self._from_thread(self._begin_turn)
+
+    def _begin_turn(self) -> None:
+        if self._turn_checkpoint is not None:
+            raise RuntimeError("a turn is already open")
+        self._turn_checkpoint = list(self._blocks)
+        self.turn_cancelled = False
+
+    def end_turn(self, committed: bool) -> None:
+        self._from_thread(self._end_turn, committed)
+
+    def _end_turn(self, committed) -> None:
+        checkpoint = self._turn_checkpoint
+        if checkpoint is None:
+            return
+        self._turn_checkpoint = None
+        if not committed:
+            # Preserve read-only commands and failure notices, not fictional results.
+            notices = [b for b in self._blocks[len(checkpoint):]
+                       if b[0] in {"player", "panel", "system"}
+                       and not (b[0] == "system" and str(b[1]).startswith("✦"))]
+            self._discard_stream()
+            self._clear_spinner()
+            self._blocks = checkpoint + notices
+            self._rerender_all()
+        self._trim_transcript()
 
     # ── GameUIProtocol: loading indicator ───────────────────────────────────────
     # A transient "thinking…" block; streaming (or stop_loading) removes it.
@@ -2045,7 +2148,24 @@ class GameApp(App):
             self._deliver_combat_text(event.value.strip())
             event.stop()
             return
-        if event.input.id != "cmd" or not self.awaiting_input:
+        if event.input.id != "cmd":
+            return
+        if not self.awaiting_input:
+            if self._active_call is None or not event.value.strip().startswith("/"):
+                return
+            command = event.value.strip()[1:]
+            if command.lower() == "cancel":
+                self._active_call.cancel()
+                self._discard_stream()
+                self.add_system("Cancellation requested. Waiting for the connection to stop...", instant=True)
+            else:
+                result = self._read_command(command)
+                if result is None:
+                    self.add_system("While thinking, use read-only commands or /cancel. Other commands must wait.", instant=True)
+                    return  # Keep blocked commands in the field.
+                self.add_panel("Saved state", result)
+            event.input.value = ""
+            event.stop()
             return
         # Enter while text is still typing out = skip the reveal, not a (blank) submit.
         if not self._reveal_idle.is_set():
@@ -2190,6 +2310,8 @@ class GameApp(App):
         if self._exiting:
             return
         self._exiting = True
+        if self._active_call is not None:
+            self._active_call.cancel()
         self.running = False
         self._release_all_waiters()
         self.exit()

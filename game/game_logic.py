@@ -6,9 +6,10 @@ from .schema import (
     ActionAdjudication, LLMResponse,
 )
 from .engine import EngineState, NPCRecord, DEFAULT_SETTING, DEFAULT_TONE
-from .stats import CallRecord, usage_counts
+from .stats import CallRecord, usage_counts, usage_reasoning_tokens
 from .config import MODEL_NARRATIVE, reasoning_kwargs
-from . import packet
+from . import config, packet
+from .api_errors import error_details
 
 
 # Active writing guidance is the system prompt and per-beat playbook. Blueprints,
@@ -25,10 +26,11 @@ _RESPONSE_SCHEMA_TEXT = json.dumps(
 # craft guidance now rides in the injected "opening" beat guidance, so this
 # just kicks it off and points at the structural fields to set.
 SEED_INSTRUCTION = (
-    "Begin the game. Write the opening scene using the beat guidance. Set "
+    "Begin the game in the saved campaign setting, tone, and starting situation. "
+    "Write the opening scene using the beat guidance. Set "
     "location, location_is_new, location_type, and location_summary, and give the "
     "player any starting gear (inventory) and coin (coin_delta) their background "
-    "implies — a deserter has little, a merchant's clerk has a purse."
+    "reasonably implies."
 )
 
 
@@ -192,6 +194,9 @@ def _named_npc_ids(player_input: str, npcs: dict[str, NPCRecord]) -> list[str]:
     tokens = set(re.findall(r"[a-z0-9]+", text))
     matched = []
     for npc_id, rec in npcs.items():
+        if any(re.search(rf"(?<!\w){re.escape(alias.casefold())}(?!\w)", text) for alias in rec.aliases):
+            matched.append(npc_id)
+            continue
         name = rec.name.lower()
         if name and name in text:
             matched.append(npc_id)
@@ -204,6 +209,8 @@ def _named_npc_ids(player_input: str, npcs: dict[str, NPCRecord]) -> list[str]:
 
 def _npc_card(rec: NPCRecord, npcs: dict[str, NPCRecord] | None = None) -> str:
     lines = [f"{rec.label} (id: {rec.id}) [{rec.role or 'unknown role'}] — disposition {rec.disposition}, last seen turn {rec.last_seen_turn}"]
+    if rec.aliases:
+        lines.append("  known nicknames: " + ", ".join(rec.aliases))
     if rec.location:
         lines.append(f"  whereabouts: {rec.location}")
     if rec.description:
@@ -572,29 +579,46 @@ def format_world_chronicle(known_facts=()) -> str:
     return "\n".join(lines)
 
 
-def _stream_completion(client, request_kwargs, on_delta):
+def _stream_completion(client, request_kwargs, on_delta, on_first_content=None, deadline=None, control=None):
     """Run a Structured-Outputs request in streaming mode, pushing the growing
     `narrative` field only after the leading mode says `narrate`, then return the
     final parsed completion."""
     emitted = 0
+    received_content = False
     # include_usage makes the API emit a final usage chunk, so get_final_completion
     # carries token counts (otherwise streamed turns would record 0 and gut stats).
     with client.chat.completions.stream(**request_kwargs, stream_options={"include_usage": True}) as stream:
-        for event in stream:
-            if event.type != "content.delta":
-                continue
-            parsed = event.parsed
-            narrative = None
-            if isinstance(parsed, dict):
-                if parsed.get("mode") == "narrate":
-                    narrative = parsed.get("narrative")
-            elif parsed is not None:
-                if getattr(parsed, "mode", None) == "narrate":
-                    narrative = getattr(parsed, "narrative", None)
-            if isinstance(narrative, str) and len(narrative) > emitted:
-                on_delta(narrative[emitted:])
-                emitted = len(narrative)
-        return stream.get_final_completion()
+        if control:
+            control.bind(stream)
+        try:
+            for event in stream:
+                if control:
+                    control.check()
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("narrator wait limit exceeded")
+                if event.type != "content.delta":
+                    continue
+                if not received_content:
+                    received_content = True
+                    if on_first_content is not None:
+                        on_first_content()
+                parsed = event.parsed
+                narrative = None
+                if isinstance(parsed, dict):
+                    if parsed.get("mode") == "narrate":
+                        narrative = parsed.get("narrative")
+                elif parsed is not None:
+                    if getattr(parsed, "mode", None) == "narrate":
+                        narrative = getattr(parsed, "narrative", None)
+                if isinstance(narrative, str) and len(narrative) > emitted:
+                    on_delta(narrative[emitted:])
+                    emitted = len(narrative)
+            if control:
+                control.check()
+            return stream.get_final_completion()
+        finally:
+            if control:
+                control.unbind()
 
 
 def build_prompt_sections(state, player_input, situation, context=None,
@@ -609,16 +633,37 @@ def build_prompt_sections(state, player_input, situation, context=None,
     purpose: it changes every turn, and putting it earlier would invalidate the
     reusable prompt prefix each time.
     """
-    index_blocks = tuple(context.index) if context else ()
+    # Thread records change during play. Left in the index, they would invalidate the
+    # cached transcript that follows, so they travel with current state instead.
+    threads, index_blocks = packet.split_blocks(
+        context.index if context else (), packet.THREADS_HEADING)
     transcript_blocks = tuple(context.transcript) if context else tuple(transcript)
-    world_blocks = tuple(context.world) if context else ()
+    essential, world_blocks = packet.split_blocks(
+        context.world if context else (), packet.ESSENTIAL_HEADINGS)
     retrieved = context.retrieved if context else ""
+    # Saved writing must not be reconstructed from the model's prior paraphrases.
+    reading = re.search(r"\b(read|notice|card|letter|document|memo|notebook|writing|written)\b",
+                        player_input, re.IGNORECASE)
+    input_words = set(_content_tokens(player_input))
+    named_documents, other_documents = [], []
+    for item in state.trinkets:
+        if not item.text:
+            continue
+        if (item.name.casefold() in player_input.casefold()
+                or reading and input_words & set(_content_tokens(item.name))):
+            named_documents.append(packet.format_document(item.name, item.text))
+        elif reading:
+            other_documents.append(packet.format_document(item.name, item.text))
 
     memory_instruction = (
         "Choose mode `request_memory` whenever a missing established detail could "
         "change this turn. Request readily rather than guessing, omitting a relevant "
         "callback, or steering around the gap to finish immediately. No lookup is "
         "needed for supplied facts or new details you are free to invent. "
+        "If current state settles the player's question, answer from it; do not "
+        "look up incidental history just to decorate that answer. "
+        "Storage cannot tell you an unplayed future outcome. Develop that from the "
+        "established situation instead of requesting a record that does not exist. "
         "Use the exact entity, event, or arc IDs shown "
         "above before using short search queries. Leave narrative empty and make no "
         "state changes. Request source excerpts only for exact wording, uncertain "
@@ -628,10 +673,31 @@ def build_prompt_sections(state, player_input, situation, context=None,
         "This is the final pass. Choose mode `narrate`, use the retrieved memory "
         "above, and set context_request to null."
     )
-    closing = f"""Write a {situation} beat in the saved campaign setting and tone.
-Follow the campaign notes without quoting them. Use beat guidance where it fits;
-the player's style and length preferences take precedence over its examples.
-Leave the player's decisions to them."""
+    closing = f"""Continue the scene in the saved campaign setting and tone.
+The engine suggested {situation}; treat this as a focus hint, not a length limit.
+Address the whole player input, including its separate actions and questions.
+Give substantial scenes room for description, character, and useful developments.
+Follow the campaign notes and length preferences without quoting them.
+Develop plausible offered leads while preserving established history and leaving
+the player's speech and decisions to them. Choose an ending that fits this scene.
+Before finalizing state_changes, check the player's physical destination. If this
+turn takes them into another room or place, set location to that final named place,
+even when dialogue is the main focus. Use the known room name when movement reaches
+a person whose room is recorded; do not leave location null after entering it."""
+    if getattr(context, "pacing", "") and situation not in {"opening", "defeat", "aftermath"}:
+        closing = context.pacing + "\n\n" + closing
+    if named_documents or other_documents:
+        closing += (
+            "\nFor reading or quoting, use the WRITTEN DOCUMENT blocks above. One marked "
+            "full is the complete saved text, including all recorded sides and footers. "
+            "One marked PARTIAL was cut, and others may not fit at all: never present "
+            "those as complete"
+            + (", and request the item ID when the rest matters. "
+               if allow_context_request else ". ")
+            + "Do not reconstruct writing from previous narration or add missing dates. "
+            "If earlier prose claimed words absent from the saved text, correct that "
+            "claim. Preserve the saved wording when an exact reading is requested."
+        )
 
     return [
         packet.SectionSpec(
@@ -654,17 +720,22 @@ Leave the player's decisions to them."""
             budget=packet.STATE_BUDGET,
             blocks=(
                 f"ENGINE STATE:\n{state.to_prompt_string()}",
+                *essential,
+                *named_documents,
                 f"CURRENT CONTEXT:\n{build_retrieval_context(state, player_input)}",
+                *threads,
                 *world_blocks,
+                *other_documents,
             ),
-            pinned=(0,),   # deterministic engine state always ships
+            # engine state, deadlines, and record IDs always ship
+            pinned=tuple(range(1 + len(essential))),
         ),
         packet.SectionSpec(
             name="memory",
             title="RETRIEVED MEMORY:",
             budget=packet.MEMORY_BUDGET,
             blocks=(retrieved,),
-            pinned=(0,) if retrieved and prioritize_retrieved else (),
+            pinned=(0,),   # shorten recall from its tail, never drop it whole
             empty_text="No stored memory was requested.",
         ),
         packet.SectionSpec(
@@ -690,7 +761,7 @@ def build_beat_guidance(state, player_input, situation) -> str:
     deliberately not part of this: the target architecture does not load them.
     """
     note = load_situation(situation)
-    blocks = [f"BEAT GUIDANCE ({situation}):\n{note}"] if note else []
+    blocks = [f"BEAT GUIDANCE ({situation}, advisory):\n{note}"] if note else []
     # The beat is classified before the response, so we can't yet know whether a
     # move lands somewhere new. Attach the arrival note to movement/travel beats so
     # the model has the depth to paint a first arrival when the move opens onto one.
@@ -725,7 +796,7 @@ def call_llm(client, system_prompt, state, player_input, model=MODEL_NARRATIVE,
              session_stats=None, force_situation: str | None = None, on_delta=None,
              context=None, transcript=(),
              allow_context_request: bool = True,
-             prioritize_retrieved: bool = False) -> LLMResponse:
+             prioritize_retrieved: bool = False, deadline=None, control=None) -> LLMResponse:
     # force_situation lets the engine set the beat directly (e.g. a defeat
     # aftermath) instead of guessing it from the player's words.
     situation = force_situation or classify_situation(
@@ -748,11 +819,15 @@ def call_llm(client, system_prompt, state, player_input, model=MODEL_NARRATIVE,
 
     t_start = time.perf_counter()
     first_narrative_ms = None
+    first_content_ms = None
     failure_type = None
     input_tokens = 0
     output_tokens = 0
     cached_input_tokens = 0
+    reasoning_tokens = 0
     result = None
+    diagnostics = {}
+    usage = None
 
     request_kwargs = dict(
         model=model,
@@ -764,6 +839,11 @@ def call_llm(client, system_prompt, state, player_input, model=MODEL_NARRATIVE,
         response_format=LLMResponse,
         **reasoning_kwargs(),
     )
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("narrator wait limit exceeded")
+        request_kwargs["timeout"] = min(config.REQUEST_TIMEOUT_SECONDS, remaining)
 
     def log(success: bool, failure: str | None) -> None:
         if session_stats is None:
@@ -778,7 +858,18 @@ def call_llm(client, system_prompt, state, player_input, model=MODEL_NARRATIVE,
             prompt_sections=prompt.report(),
             stream_requested=on_delta is not None,
             first_narrative_ms=first_narrative_ms,
+            first_content_ms=first_content_ms,
+            reasoning_tokens=reasoning_tokens,
+            usage_available=usage is not None,
+            response_mode=getattr(result, "mode", None),
+            call_stage=("memory_followup" if prioritize_retrieved else situation
+                        if situation in {"opening", "aftermath", "defeat"} else "initial"),
+            **diagnostics,
         ))
+
+    def first_content():
+        nonlocal first_content_ms
+        first_content_ms = (time.perf_counter() - t_start) * 1000
 
     def relay(delta):
         nonlocal first_narrative_ms
@@ -787,22 +878,33 @@ def call_llm(client, system_prompt, state, player_input, model=MODEL_NARRATIVE,
         on_delta(delta)
 
     try:
+        if control:
+            control.check()
         # Structured Outputs: the API constrains generation to the LLMResponse
         # schema. Application validators still check references and field combinations;
         # schema compliance does not guarantee semantic correctness.
         # The leading mode field decides whether the response is narration or a private
         # memory request. Narrative streams only after mode is `narrate`.
         if on_delta is not None:
-            completion = _stream_completion(client, request_kwargs, relay)
+            completion = _stream_completion(client, request_kwargs, relay, first_content, deadline, control)
         else:
             completion = client.chat.completions.parse(**request_kwargs)
+        if control:
+            control.check()
         usage = getattr(completion, "usage", None)  # may be absent on a stream
+        diagnostics = error_details(completion)
         input_tokens, output_tokens, cached_input_tokens = usage_counts(usage)
+        reasoning_tokens = usage_reasoning_tokens(usage)
         msg = completion.choices[0].message
         result = msg.parsed
         if result is None:
             failure_type = "refusal" if getattr(msg, "refusal", None) else "incomplete"
     except Exception as exc:
+        diagnostics = error_details(exc)
+        usage = getattr(getattr(exc, "completion", None), "usage", None)
+        if usage is not None:
+            input_tokens, output_tokens, cached_input_tokens = usage_counts(usage)
+            reasoning_tokens = usage_reasoning_tokens(usage)
         log(False, failure_type or type(exc).__name__)
         raise
 
@@ -828,11 +930,11 @@ ADJUDICATOR_SYSTEM_PROMPT = (
     "sentence lands differently in a downpour, in a crowded room, against something "
     "already burning, or on stone. Terrain, weather, cover, and what the target IS all "
     "count.\n"
-    "- Weigh it against what the character has ESTABLISHED. The CAN DO list is "
-    "exhaustive. If they draw on something that isn't on it, the verdict is `fizzles`: "
-    "nothing answers, and they're untrained, not wrong to try. Set capability_used to "
-    "null for anything a person could simply attempt (kicking a brazier, a bluff, "
-    "throwing sand) and only name a capability that is actually listed.\n"
+    "- The CAN DO list records special capabilities and their reserves. An unlisted "
+    "special power cannot be claimed into existence. Ordinary actions do not require "
+    "an entry: judge a bluff, a shove, using cover, or throwing sand against the scene, "
+    "tools, and background. Set capability_used to null for ordinary attempts and "
+    "only name a capability that is actually listed.\n"
     "- Anyone can TRY anything. Never refuse an attempt, never scold, never break the "
     "fiction to explain a rule. An attempt that can't work just doesn't work, in the "
     "world's own terms.\n"
@@ -847,8 +949,10 @@ ADJUDICATOR_SYSTEM_PROMPT = (
     "GENRE: whatever the setting is. The same judgment serves a hedge-witch's working, a "
     "netrunner's ICE-breaker, a jammed clockwork limb, a thrown lantern, or a lie. Name "
     "effects in the world's own words (effect_label), never in generic game terms.\n\n"
-    "NARRATION: one or two sentences, present tense, second person, in the story's "
-    "voice. It is printed to the player exactly as you write it. Narrate what happens, "
+    "NARRATION: a brief action beat, present tense, second person. Apply the saved "
+    "Setting, Tone, and Campaign notes supplied in THE FIGHT, including humor or "
+    "sparseness when requested. It is printed to the player exactly as you write it. "
+    "Narrate what happens, "
     "not what you decided. Never mention verdicts, tiers, rules, or numbers."
 )
 
@@ -867,7 +971,7 @@ def run_adjudication(client, action_text: str, state_block: str, enemy_block: st
     user_message = (
         f"THE FIGHT:\n{scene_block or '(no notable surroundings recorded)'}\n\n"
         f"THE PLAYER:\n{state_block}\n\n"
-        f"WHAT THEY CAN DO (exhaustive; anything else is untrained):\n"
+        f"REGISTERED SPECIAL CAPABILITIES (ordinary attempts need no entry):\n"
         f"{capability_block}\n\n"
         f"ENEMIES (use these exact ids for target_id):\n{enemy_block}\n\n"
         f"WHAT THE PLAYER JUST DESCRIBED DOING:\n{action_text}\n\n"

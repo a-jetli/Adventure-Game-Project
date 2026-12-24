@@ -86,6 +86,7 @@ def compute_highlight_spans(
     items: list[str] | None = None,
     descriptors: list[str] | None = None,
     npcs: list[str] | None = None,
+    npc_aliases: dict[str, str] | None = None,
 ) -> list[tuple[int, int, str, str | None]]:
     """Role-tag spans of `text`. Returns `(start, end, role, key)` tuples in
     application order; `key` is the lowercase entity name for tooltip lookup, or
@@ -95,6 +96,7 @@ def compute_highlight_spans(
     items = items or []
     descriptors = descriptors or []
     npcs = npcs or []
+    npc_aliases = npc_aliases or {}
     spans: list[tuple[int, int, str, str | None]] = []
 
     if player_name:
@@ -118,6 +120,13 @@ def compute_highlight_spans(
             continue
         for m in re.finditer(re.escape(npc), text, re.IGNORECASE):
             spans.append((m.start(), m.end(), ROLE_NPC, npc.lower()))
+    for alias, canonical in sorted(
+        npc_aliases.items(), key=lambda pair: len(pair[0]), reverse=True
+    ):
+        if len(alias) < 3 or not canonical:
+            continue
+        for m in re.finditer(rf"(?<!\w){re.escape(alias)}(?!\w)", text, re.IGNORECASE):
+            spans.append((m.start(), m.end(), ROLE_NPC, canonical.lower()))
     # Directions last: added after the entity spans so a named place that happens to
     # start with a heading ("West Bridge") is claimed by its location span first
     # (first-wins per character), while a bare "west road" is claimed whole here.

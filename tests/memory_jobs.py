@@ -1,19 +1,26 @@
 """Background job and turn-save failure checks. No provider calls."""
 
+from concurrent.futures import Future
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
+import threading
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from game import logs
 from game.engine import EngineState, PlayerCharacter
 from game.identity import new_stable_id
 from game.memory import (
-    ArcSummaryOutput, CampaignStore, CompactionProposal,
-    _fallback_story_output, _utc_now,
+    ArcEventContext, ArcRefreshCandidate, ArcSummaryOutput, ArchiveCandidate,
+    CampaignStore, CompactionProposal, CompactionWorker, _fallback_story_output,
+    _parse_worker, _utc_now, compact_candidate, refresh_arc_candidate,
 )
 from game.session import GameSession
+from game.stats import SessionStats
 
 
 class MemoryJobTests(unittest.TestCase):
@@ -21,6 +28,31 @@ class MemoryJobTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.store = CampaignStore(Path(directory.name) / "campaign.sqlite3")
+
+    def test_killed_worker_job_requeues_without_hiding_or_deleting_sources(self):
+        for number in range(1,32):
+            self.store.append_turn(number,"Wait.","Nothing was collected.",{})
+        job = self.store.queue_compaction_job()
+        script = """
+import os, sys
+from game.memory import CampaignStore
+store = CampaignStore(sys.argv[1])
+candidate = store.claim_background_job()
+assert candidate is not None
+os._exit(9)
+"""
+        result = subprocess.run([sys.executable,"-c",script,str(self.store.path)],timeout=10,capture_output=True)
+        self.assertEqual(result.returncode,9,result.stderr.decode())
+        reopened = CampaignStore(self.store.path)
+        self.assertEqual(reopened.background_job(job)["status"],"running")
+        self.assertEqual(reopened.recover_interrupted_jobs(),1)
+        self.assertEqual(reopened.background_job(job)["status"],"queued")
+        self.assertEqual(len(reopened.recent_turns()),31)
+        self.assertEqual(len(reopened.turns_by_id(list(range(1,32)))),31)
+        candidate = reopened.claim_background_job()
+        self.assertEqual(candidate.job_id,job)
+        self.assertTrue(reopened.apply_job_compaction(CompactionProposal(candidate,_fallback_story_output(candidate))))
+        self.assertEqual(len(reopened.turns_by_id(list(range(1,32)))),31)
 
     def queue_arc(self):
         turn = self.store.append_turn(
@@ -159,6 +191,119 @@ class MemoryJobTests(unittest.TestCase):
             schedule.assert_not_called()
         self.assertEqual(self.store.recent_turns(), [])
         self.assertEqual(self.store.load_state(), before)
+
+    def test_parse_worker_logs_success_usage_and_returns_completion(self):
+        self.store.append_turn(1, "Look.", "The door is sealed.", {})
+        candidate = ArchiveCandidate(1, tuple(self.store.recent_turns()))
+        usage = SimpleNamespace(
+            prompt_tokens=120, completion_tokens=30,
+            prompt_tokens_details=SimpleNamespace(cached_tokens=45),
+        )
+        completion = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(parsed=_fallback_story_output(candidate)))],
+            usage=usage,
+        )
+        client, stats = Mock(), SessionStats()
+        client.chat.completions.parse.return_value = completion
+
+        returned = _parse_worker(client, stats, "[custom]", model="m-worker")
+        self.assertIs(returned, completion)
+        self.assertEqual(stats.total_calls, 1)
+        self.assertEqual(stats.failed_calls, 0)
+        rec = stats.calls[0]
+        self.assertTrue(rec.success and rec.usage_available)
+        self.assertEqual((rec.turn, rec.player_input, rec.model), (-1, "[custom]", "m-worker"))
+        self.assertEqual((rec.input_tokens, rec.output_tokens, rec.cached_input_tokens), (120, 30, 45))
+        self.assertGreaterEqual(rec.latency_ms, 0)
+
+        # compact_candidate and refresh_arc_candidate log once each, with accurate usage_available.
+        story_stats = SessionStats()
+        compact_candidate(client, candidate, "m-story", session_stats=story_stats)
+        self.assertEqual(story_stats.total_calls, 1)
+        self.assertTrue(story_stats.calls[0].usage_available)
+        self.assertEqual(story_stats.calls[0].player_input, "[story-memory]")
+
+        arc_cand = ArcRefreshCandidate(
+            revision=1, job_id=new_stable_id("job"), schema_version=6,
+            arc_id=new_stable_id("arc"), title="Passage",
+            events=(ArcEventContext(new_stable_id("event"), "Door", "Sealed.", 0, (1,)),),
+            turns=candidate.turns,
+        )
+        arc_out = ArcSummaryOutput(summary="Door stays sealed.", covered_event_ids=list(arc_cand.event_ids),
+                                   covered_source_turn_ids=[1])
+        client.chat.completions.parse.return_value = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(parsed=arc_out))], usage=None,
+        )
+        arc_stats = SessionStats()
+        self.assertEqual(refresh_arc_candidate(client, arc_cand, "m-arc", session_stats=arc_stats), arc_out)
+        self.assertEqual(arc_stats.total_calls, 1)
+        self.assertEqual(arc_stats.failed_calls, 0)
+        self.assertFalse(arc_stats.calls[0].usage_available)
+        self.assertEqual(arc_stats.calls[0].player_input, "[arc-summary]")
+
+    def test_parse_worker_records_none_parsed_failure_once_with_usage_flag(self):
+        for usage, expected_available in ((dict(prompt_tokens=50, completion_tokens=10), True), (None, False)):
+            client, stats = Mock(), SessionStats()
+            client.chat.completions.parse.return_value = SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(parsed=None))], usage=usage,
+            )
+            with self.assertRaises(RuntimeError):
+                _parse_worker(client, stats, "[story-memory]", model="m-fail")
+            self.assertEqual((stats.total_calls, stats.failed_calls), (1, 1))
+            self.assertEqual(stats.calls[0].usage_available, expected_available)
+
+    def test_compaction_worker_single_future_drain_error_and_close(self):
+        started, release = threading.Event(), threading.Event()
+        outcomes = [ValueError("bad batch"), "ok"]
+
+        def compact(_candidate):
+            started.set()
+            release.wait(2)
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        worker = CompactionWorker(compact)
+        self.addCleanup(worker.close)
+        self.assertFalse(hasattr(worker, "_results"))
+        candidate = ArchiveCandidate(revision=1, turns=())
+
+        self.assertTrue(worker.submit(candidate))
+        self.assertTrue(started.wait(2))
+        self.assertTrue(worker.busy)
+        self.assertEqual(worker.drain(), [])
+        self.assertFalse(worker.submit(candidate))
+
+        release.set()
+        worker._future.result(timeout=2)
+        self.assertTrue(worker.busy)
+        self.assertFalse(worker.submit(candidate))
+
+        drained = worker.drain()
+        self.assertEqual(len(drained), 1)
+        self.assertIsNone(drained[0].output)
+        self.assertEqual(drained[0].error, "bad batch")
+        self.assertEqual(worker.drain(), [])
+        self.assertFalse(worker.busy)
+
+        # Next submission works, drains once, and close preserves cancelled/shutdown semantics.
+        self.assertTrue(worker.submit(candidate))
+        worker._future.result(timeout=2)
+        second = worker.drain()
+        self.assertEqual(len(second), 1)
+        self.assertEqual(second[0].output, "ok")
+        self.assertEqual(worker.drain(), [])
+
+        cancelled = Future()
+        cancelled.cancel()
+        worker._future = cancelled
+        self.assertEqual(worker.drain(), [])
+        self.assertFalse(worker.busy)
+
+        worker.close()
+        with self.assertRaises(RuntimeError):
+            worker.submit(candidate)
 
 
 if __name__ == "__main__":

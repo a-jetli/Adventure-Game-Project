@@ -13,18 +13,24 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
-from queue import Empty, Queue
-from typing import Callable, Literal
+from typing import TYPE_CHECKING, Annotated, Callable, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, create_model, field_validator, model_validator
 
 from game.config import reasoning_kwargs
+from game.encounters import encounter_context, initialize_encounters, record_encounters
 from game.identity import new_stable_id, stable_id_kind, normalize_alias
 from game.schema import EntityProposal, MemoryRequest, NarratorMemoryProposals
 from game.stats import CallRecord, usage_counts
+
+
+if TYPE_CHECKING:
+    from game.world import WorldReviewCandidate, WorldReviewOutput
 
 
 SCHEMA_VERSION = 6
@@ -38,6 +44,11 @@ SEARCH_STOPWORDS = {
     "their", "was", "were", "are", "have", "had", "did", "does", "about",
 }
 PRESENCE_RELATION = "present at"
+NO_LOCATION = {"", "unknown"}  # normalized values that name no place
+
+
+def _visibility_tag(row: sqlite3.Row) -> str:
+    return "" if row["visibility"] == "known" else f" [{row['visibility']}]"
 
 
 def _utc_now() -> str:
@@ -269,8 +280,8 @@ class ArcSummaryOutput(BaseModel):
 
 @dataclass(frozen=True)
 class CompactionProposal:
-    candidate: ArchiveCandidate | ArcRefreshCandidate
-    output: StoryMemoryOutput | ArcSummaryOutput | None
+    candidate: ArchiveCandidate | ArcRefreshCandidate | WorldReviewCandidate
+    output: StoryMemoryOutput | ArcSummaryOutput | WorldReviewOutput | None
     error: str | None = None
 
 
@@ -295,6 +306,10 @@ class PreparedFact:
     visibility: str
     action: str = "establish"
     competing_id: str | None = None
+    due_day: int | None = None
+    due_time: str | None = None
+    expires_at_deadline: bool = False
+    end_on_acquisition_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -361,6 +376,17 @@ class WorldHook:
 
 
 @dataclass(frozen=True)
+class StoryActivity:
+    """Pacing evidence from committed thread changes, not a judgment of prose."""
+
+    open_threads: int = 0
+    last_opened_turn: int = 0
+    last_updated_turn: int = 0
+    recent_thread: WorldHook | None = None
+    recent_thread_turn: int = 0
+
+
+@dataclass(frozen=True)
 class WorldRelation:
     subject_id: str
     relation: str
@@ -400,6 +426,7 @@ class LocalWorld:
     present: tuple[WorldEntity, ...] = ()
     facts: tuple[WorldFactRecord, ...] = ()
     hooks: tuple[WorldHook, ...] = ()
+    history: str = ""
 
     @property
     def empty(self) -> bool:
@@ -544,6 +571,17 @@ class CampaignStore:
                     evidence TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS fact_rules (
+                    fact_id TEXT PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE,
+                    due_day INTEGER CHECK (due_day >= 1),
+                    due_minute INTEGER CHECK (due_minute BETWEEN 0 AND 1439),
+                    expires_at_deadline INTEGER NOT NULL DEFAULT 0 CHECK (expires_at_deadline IN (0,1)),
+                    end_on_acquisition_id TEXT REFERENCES entities(id),
+                    CHECK ((due_day IS NULL) = (due_minute IS NULL)),
+                    CHECK (expires_at_deadline = 0 OR due_day IS NOT NULL)
+                );
+                CREATE INDEX IF NOT EXISTS fact_rules_deadline ON fact_rules(due_day, due_minute);
 
                 CREATE TABLE IF NOT EXISTS fact_changes (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -762,6 +800,7 @@ class CampaignStore:
                 """
             )
             db.executescript(schema + f"PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;")
+            initialize_encounters(db)
             # Existing rows predate the search triggers. Populate only missing IDs so
             # opening a campaign stays idempotent and does not duplicate results.
             db.executescript(
@@ -814,6 +853,50 @@ class CampaignStore:
             """,
             (SCHEMA_VERSION, payload, player_name, current_turn, now, now),
         )
+
+    @staticmethod
+    def _apply_fact_rules(db, state_data, turn_id, now):
+        owned_names = [item["name"] for group in ("weapons", "armor", "consumables", "trinkets")
+                       for item in state_data.get(group, [])]
+        owned = {normalize_alias(name) for name in owned_names}
+        owned_ids = set()
+        for name in owned:
+            matches = db.execute("""SELECT DISTINCT a.entity_id FROM entity_aliases a
+                JOIN entities e ON e.id=a.entity_id
+                WHERE a.normalized_alias=? AND e.kind='item'""", (name,)).fetchall()
+            if len(matches) == 1:
+                owned_ids.add(matches[0][0])
+        day, minute = state_data.get("day", 1), int(state_data.get("time_of_day", 0) * 60 + 1e-6)
+        rules = db.execute("""SELECT r.*, f.visibility, e.name AS item_name FROM fact_rules r
+            JOIN facts f ON f.id=r.fact_id LEFT JOIN entities e ON e.id=r.end_on_acquisition_id
+            WHERE f.status='active'""").fetchall()
+        for rule in rules:
+            expired = (rule["expires_at_deadline"] and (day, minute) >= (rule["due_day"], rule["due_minute"]))
+            acquired = rule["end_on_acquisition_id"] in owned_ids
+            if not expired and not acquired:
+                continue
+            db.execute("UPDATE facts SET status='ended', ended_turn_id=? WHERE id=?", (turn_id, rule["fact_id"]))
+            db.execute("""INSERT INTO fact_changes (fact_id,action,source_turn_id,
+                previous_visibility,new_visibility,previous_status,new_status,created_at)
+                VALUES (?,'end',?,?,?,'active','ended',?)""",
+                (rule["fact_id"], turn_id, rule["visibility"], rule["visibility"], now))
+
+    def deadline_context(self, day: int, time_of_day: float) -> str:
+        with self._connect() as db:
+            rows = db.execute("""SELECT f.id,f.text,f.visibility,f.status,r.*,e.name FROM fact_rules r
+                JOIN facts f ON f.id=r.fact_id JOIN entities e ON e.id=f.subject_id
+                WHERE f.status IN ('active','disputed') AND r.due_day IS NOT NULL
+                ORDER BY r.due_day,r.due_minute LIMIT 12""").fetchall()
+        lines = []
+        for row in rows:
+            current = (day, int(time_of_day * 60 + 1e-6))
+            due = (row["due_day"], row["due_minute"])
+            state = "OVERDUE" if current > due else "due now" if current == due else "pending"
+            if row["status"] == "disputed":
+                state = "DISPUTED; do not assume this commitment is established"
+            lines.append(f"- {row['id']} [{row['visibility']}, {state}] {row['name']}: {row['text']} "
+                         f"Due day {row['due_day']} at {row['due_minute']//60:02}:{row['due_minute']%60:02}.")
+        return ("DEADLINES: overdue does not mean fulfilled. Do not invent completion.\n" + "\n".join(lines)) if lines else ""
 
     def save_state(self, state_data: dict, player_name: str, current_turn: int) -> None:
         now = _utc_now()
@@ -1194,7 +1277,13 @@ class CampaignStore:
                     subject_id=subject_id,
                     text=proposal.text.strip(),
                     visibility=proposal.visibility,
+                    due_day=proposal.due_day,
+                    due_time=proposal.due_time,
+                    expires_at_deadline=proposal.expires_at_deadline,
+                    end_on_acquisition_id=resolve_entity(proposal.end_on_acquisition_ref, "acquired item"),
                 ))
+                if prepared_facts[-1].end_on_acquisition_id is not None and entity_kind[prepared_facts[-1].end_on_acquisition_id] != "item":
+                    raise MemoryValidationError("acquisition rule must reference an item")
                 continue
 
             fact_id = proposal.fact_ref or ""
@@ -1391,9 +1480,70 @@ class CampaignStore:
                 self._write_narrator_memory(
                     db, narrator_memory, source_turn_id=turn_id, now=now
                 )
+            self._sync_npc_presence(db, state_data, turn_id)
+            record_encounters(self, db, turn_id, state_data, state_changes, accepted_changes)
+            self._apply_fact_rules(db, state_data, turn_id, now)
             self._upsert_state(db, state_data, player_name, current_turn, now)
             db.commit()
             return turn_id
+
+    def _sync_npc_presence(self, db: sqlite3.Connection, state_data: dict,
+                           source_turn_id: int) -> None:
+        """Mirror accepted NPC locations in the same transaction as the turn."""
+        placements = [
+            npc for npc in state_data.get("npcs", {}).values()
+            if npc.get("name") and normalize_alias(npc.get("location") or "") not in NO_LOCATION
+        ]
+        records = [
+            ("person", npc["name"], (npc["id"], *npc.get("aliases", [])))
+            for npc in state_data.get("npcs", {}).values() if npc.get("name")
+        ] + [("location", npc["location"], ()) for npc in placements]
+        identities = self.ensure_entities(
+            records, connection=db, source_turn_id=source_turn_id
+        )
+        locations: dict[str, list[str | None]] = {}
+        for npc in state_data.get("npcs", {}).values():
+            subject = identities.get(("person", normalize_alias(npc.get("name", ""))))
+            if subject is not None:
+                locations.setdefault(subject, []).append(npc.get("location"))
+            if subject is None and npc.get("aliases"):
+                raise MemoryValidationError("NPC nickname has an ambiguous world identity")
+            for alias in npc.get("aliases", []):
+                if db.execute("SELECT 1 FROM entity_aliases WHERE normalized_alias=? AND entity_id!=?",
+                              (normalize_alias(alias), subject)).fetchone():
+                    raise MemoryValidationError("NPC nickname already identifies another entity")
+
+        def end_presence(subject: str, keep: str | None = None) -> None:
+            db.execute(
+                """UPDATE entity_relations SET status = 'ended', ended_turn_id = ?
+                   WHERE subject_id = ? AND relation = ?
+                     AND status IN ('active', 'disputed')
+                     AND (object_id IS NOT ? OR status = 'disputed')""",
+                (source_turn_id, subject, PRESENCE_RELATION, keep),
+            )
+
+        for subject, values in locations.items():
+            # None means no location was ever given. NPCs can share one identity,
+            # so the link ends only when none of them may still be there.
+            if all(value is not None and normalize_alias(value) in NO_LOCATION
+                   for value in values):
+                end_presence(subject)
+        for npc in placements:
+            subject = identities.get(("person", normalize_alias(npc["name"])))
+            location = identities.get(("location", normalize_alias(npc["location"])))
+            if not subject or not location:
+                continue  # Do not guess when an identity is ambiguous.
+            end_presence(subject, keep=location)
+            db.execute(
+                """INSERT INTO entity_relations
+                       (subject_id, relation, object_id, source_turn_id, note)
+                   SELECT ?, ?, ?, ?, 'From accepted NPC location.'
+                   WHERE NOT EXISTS (
+                       SELECT 1 FROM entity_relations WHERE subject_id = ?
+                       AND relation = ? AND object_id = ? AND status = 'active')""",
+                (subject, PRESENCE_RELATION, location, source_turn_id,
+                 subject, PRESENCE_RELATION, location),
+            )
 
     @staticmethod
     def _write_narrator_memory(
@@ -1481,6 +1631,10 @@ class CampaignStore:
                     fact.id, "establish", None, fact.visibility,
                     None, "active",
                 )
+                if fact.due_day is not None or fact.end_on_acquisition_id is not None:
+                    due_minute = (int(fact.due_time[:2]) * 60 + int(fact.due_time[3:])) if fact.due_time else None
+                    db.execute("INSERT INTO fact_rules VALUES (?,?,?,?,?)",
+                               (fact.id, fact.due_day, due_minute, int(fact.expires_at_deadline), fact.end_on_acquisition_id))
                 continue
 
             current = db.execute(
@@ -1846,14 +2000,16 @@ class CampaignStore:
             return cursor.rowcount
 
     def claim_background_job(
-        self,
-    ) -> ArchiveCandidate | ArcRefreshCandidate | None:
+        self, *, include_world: bool = False,
+    ) -> ArchiveCandidate | ArcRefreshCandidate | WorldReviewCandidate | None:
         """Claim the oldest queued job, regardless of its worker kind."""
         while True:
             with self._connect() as db:
                 row = db.execute(
                     """SELECT job_kind FROM background_jobs
-                       WHERE status = 'queued' ORDER BY created_at, id LIMIT 1"""
+                       WHERE status = 'queued' AND (job_kind IN ('story_memory','arc_summary')
+                            OR (? AND job_kind = 'world_review'))
+                       ORDER BY created_at, id LIMIT 1""", (include_world,)
                 ).fetchone()
             if row is None:
                 return None
@@ -1862,7 +2018,8 @@ class CampaignStore:
             elif row["job_kind"] == "arc_summary":
                 candidate = self.claim_arc_refresh_job()
             else:
-                return None
+                from game.world import claim_world_review
+                candidate = claim_world_review(self)
             if candidate is not None:
                 return candidate
             # A rejected queued job is now failed. Do not let it hide valid work.
@@ -3030,16 +3187,21 @@ class CampaignStore:
     def ensure_entities(
         self,
         records: list[tuple[str, str, tuple[str, ...]]],
+        *,
+        connection: sqlite3.Connection | None = None,
+        source_turn_id: int | None = None,
     ) -> dict[tuple[str, str], str]:
         """Give already-established engine objects stable memory identities.
 
-        These rows describe state that existed before the current turn, so they do not
-        claim a source turn or create narrative facts.
+        Context assembly uses unsourced existing state. A turn commit can pass its
+        connection and source ID to create identities without a separate transaction.
         """
         resolved: dict[tuple[str, str], str] = {}
         now = _utc_now()
-        with self._write_lock, self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self._write_lock, (nullcontext(connection) if connection is not None
+                               else self._connect()) as db:
+            if connection is None:
+                db.execute("BEGIN IMMEDIATE")
             for kind, raw_name, raw_aliases in records:
                 name = raw_name.strip()
                 if not name or kind not in {
@@ -3073,20 +3235,21 @@ class CampaignStore:
                     db.execute(
                         """INSERT INTO entities (
                                id, kind, name, created_turn_id, created_at
-                           ) VALUES (?, ?, ?, NULL, ?)""",
-                        (entity_id, kind, name, now),
+                           ) VALUES (?, ?, ?, ?, ?)""",
+                        (entity_id, kind, name, source_turn_id, now),
                     )
                 else:
                     continue
                 for display, key in aliases:
                     db.execute(
                         """INSERT OR IGNORE INTO entity_aliases (
-                               entity_id, alias, normalized_alias
-                           ) VALUES (?, ?, ?)""",
-                        (entity_id, display, key),
+                               entity_id, alias, normalized_alias, source_turn_id
+                           ) VALUES (?, ?, ?, ?)""",
+                        (entity_id, display, key, source_turn_id),
                     )
                 resolved[(kind, normalize_alias(name))] = entity_id
-            db.commit()
+            if connection is None:
+                db.commit()
         return resolved
 
     def resolve_mentions(self, text: str, limit: int = 8) -> list[str]:
@@ -3095,40 +3258,53 @@ class CampaignStore:
         A partial or ambiguous name never becomes an identity guess. Longer aliases
         win first, so "North Gate" resolves before the more general "gate".
         """
-        haystack = normalize_alias(text or "")
-        if not haystack or limit <= 0:
+        if not text.strip() or limit <= 0:
             return []
         with self._connect() as db:
-            rows = db.execute(
-                """
-                SELECT e.id, e.name AS alias FROM entities e
-                WHERE e.retired_turn_id IS NULL
-                UNION ALL
-                SELECT a.entity_id, a.alias FROM entity_aliases a
-                JOIN entities e ON e.id = a.entity_id
-                WHERE e.retired_turn_id IS NULL
-                """
-            ).fetchall()
+            return self._match_mentions(text, self._mention_index(db), limit)
 
-        owners: dict[str, set[str]] = {}
-        for row in rows:
-            alias = normalize_alias(row["alias"])
+    @staticmethod
+    def _mention_index(db):
+        owners = {}
+        for entity, name in db.execute(
+            """SELECT id, name FROM entities WHERE retired_turn_id IS NULL
+               UNION ALL SELECT a.entity_id, a.normalized_alias FROM entity_aliases a
+               JOIN entities e ON e.id=a.entity_id WHERE e.retired_turn_id IS NULL"""):
+            alias = normalize_alias(name)
             if alias:
-                owners.setdefault(alias, set()).add(row["id"])
+                owners.setdefault(alias, set()).add(entity)
+        return [(alias, next(iter(ids))) for alias, ids in
+                sorted(owners.items(), key=lambda pair: (-len(pair[0]), pair[0])) if len(ids) == 1]
 
-        resolved: list[str] = []
-        for alias in sorted(owners, key=lambda value: (-len(value), value)):
-            entity_ids = owners[alias]
-            if len(entity_ids) != 1:
-                continue
-            if not re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", haystack):
-                continue
-            entity_id = next(iter(entity_ids))
-            if entity_id not in resolved:
-                resolved.append(entity_id)
-            if len(resolved) >= limit:
-                break
-        return resolved
+    @staticmethod
+    def _match_mentions(text, aliases, limit):
+        haystack = normalize_alias(text)
+        matches = []
+        for alias, entity in aliases:
+            if alias in haystack and entity not in matches and re.search(
+                    rf"(?<!\w){re.escape(alias)}(?!\w)", haystack):
+                matches.append(entity)
+                if len(matches) >= limit:
+                    break
+        return matches
+
+    @staticmethod
+    def _ended_facts(db: sqlite3.Connection, entity_ids: list[str],
+                     limit: int = 4) -> list[sqlite3.Row]:
+        """Ended facts about these entities, timed or acquisition holds first."""
+        marks = ",".join("?" for _ in entity_ids)
+        return db.execute(
+            f"""SELECT f.id, e.name AS subject_name, f.text, f.visibility,
+                       f.source_turn_id, f.ended_turn_id
+                FROM facts f
+                JOIN entities e ON e.id = f.subject_id
+                LEFT JOIN fact_rules r ON r.fact_id = f.id
+                WHERE f.status = 'ended' AND f.ended_turn_id IS NOT NULL
+                  AND (f.subject_id IN ({marks})
+                       OR r.end_on_acquisition_id IN ({marks}))
+                ORDER BY r.fact_id IS NULL, f.ended_turn_id DESC, f.id LIMIT ?""",
+            [*entity_ids, *entity_ids, limit],
+        ).fetchall()
 
     def linked_memory(
         self,
@@ -3138,6 +3314,7 @@ class CampaignStore:
         max_relations: int = 10,
         max_events: int = 6,
         max_arcs: int = 4,
+        max_hooks: int = 8,
     ) -> str:
         """Render records directly connected to known entity IDs.
 
@@ -3159,6 +3336,15 @@ class CampaignStore:
                       AND subject_id IN ({valid_marks})
                     ORDER BY source_turn_id DESC LIMIT ?""",
                 [*valid_ids, max_facts],
+            ).fetchall()
+            ended_rows = self._ended_facts(db, valid_ids)
+            history = encounter_context(db, valid_ids)
+            hook_rows = db.execute(
+                f"""SELECT id, title, summary, status FROM hooks
+                    WHERE status IN ('open', 'dormant')
+                      AND anchor_entity_id IN ({valid_marks})
+                    ORDER BY last_reinforced_turn_id DESC LIMIT ?""",
+                [*valid_ids, max_hooks],
             ).fetchall()
             relation_rows = db.execute(
                 f"""SELECT r.id, r.subject_id, r.relation, r.object_id, r.note,
@@ -3203,18 +3389,26 @@ class CampaignStore:
         lines.append("Entities: " + ", ".join(
             f"{entity.name} [{entity.id}]" for entity in entities.values()
         ))
+        if history:
+            lines.append(history)
+
         if fact_rows:
             lines.append("Facts:")
             for row in fact_rows:
-                visibility = (
-                    "" if row["visibility"] == "known"
-                    else f" [{row['visibility']}]"
-                )
                 status = " [DISPUTED]" if row["status"] == "disputed" else ""
                 lines.append(
                     f"- {row['id']} | {names.get(row['subject_id'], row['subject_id'])}: "
-                    f"{row['text']}{visibility}{status}"
+                    f"{row['text']}{_visibility_tag(row)}{status}"
                 )
+        if ended_rows:
+            lines.append("Ended facts (history, not in force now; the ending alone "
+                         "does not show what happened next):")
+            lines.extend(
+                f"- {row['id']} | {row['subject_name']}: {row['text']}{_visibility_tag(row)} "
+                f"[ENDED; source turn IDs: made {row['source_turn_id']}, "
+                f"ended {row['ended_turn_id']}]"
+                for row in ended_rows
+            )
         if relation_rows:
             lines.append("Relationships:")
             for row in relation_rows:
@@ -3223,6 +3417,10 @@ class CampaignStore:
                     f"- {row['subject_name']} [{row['subject_id']}] "
                     f"{row['relation']} {row['object_name']} [{row['object_id']}]{note}"
                 )
+        if hook_rows:
+            lines.append("Unfinished threads:")
+            lines.extend(f"- {row['id']} | {row['status']} | {row['title']}: {row['summary']}"
+                         for row in hook_rows)
         if event_rows:
             lines.append("Events:")
             for row in event_rows:
@@ -3238,6 +3436,34 @@ class CampaignStore:
                     f"- {row['id']} | {row['status']} | {row['title']}{summary}"
                 )
         return "\n".join(lines)
+
+    def carried_context(self, focus: list[str], items: list[str]) -> str:
+        """A loan may be recorded against the item, with only its lender named."""
+        if not focus or not items:
+            return ""
+        focus = list(dict.fromkeys(focus))[:8]
+        targets = ",".join("?" for _ in focus)
+        held = ",".join("?" for _ in items)
+        with self._connect() as db:
+            linked = {row[0] for row in db.execute(
+                f"""SELECT object_id FROM entity_relations
+                    WHERE status='active' AND subject_id IN ({targets}) AND object_id IN ({held})
+                    UNION SELECT subject_id FROM entity_relations
+                    WHERE status='active' AND object_id IN ({targets}) AND subject_id IN ({held})""",
+                [*focus, *items, *focus, *items])}
+            names = [row[0] for row in db.execute(
+                f"""SELECT DISTINCT a.normalized_alias FROM entity_aliases a
+                    WHERE a.entity_id IN ({targets}) AND NOT EXISTS (
+                        SELECT 1 FROM entity_aliases b JOIN entities e ON e.id=b.entity_id
+                        WHERE b.normalized_alias=a.normalized_alias AND b.entity_id!=a.entity_id
+                          AND e.retired_turn_id IS NULL)""", focus)]
+            if names:
+                mention = re.compile(rf"(?<!\w)(?:{'|'.join(map(re.escape, names))})(?!\w)")
+                linked.update(row[0] for row in db.execute(
+                    f"""SELECT subject_id, text FROM facts WHERE subject_id IN ({held})
+                        AND visibility='known' AND status IN ('active','disputed')""", items)
+                    if mention.search(normalize_alias(row[1])))
+        return self.linked_memory([item for item in items if item in linked], max_events=0)
 
     def automatic_recall(self, player_input: str) -> str:
         """Return only records linked to an exact entity mention."""
@@ -3262,7 +3488,7 @@ class CampaignStore:
         hits: list[MemorySearchHit] = []
         with self._connect() as db:
             facts = db.execute(
-                """SELECT f.id, f.text, f.status, bm25(facts_search) AS rank
+                """SELECT f.id, f.text, f.status, f.visibility, bm25(facts_search) AS rank
                    FROM facts_search
                    JOIN facts f ON f.id = facts_search.record_id
                    WHERE facts_search MATCH ?
@@ -3300,7 +3526,7 @@ class CampaignStore:
 
         hits.extend(MemorySearchHit(
             "fact", row["id"], "",
-            row["text"] + (" [DISPUTED]" if row["status"] == "disputed" else ""),
+            row["text"] + _visibility_tag(row) + (" [DISPUTED]" if row["status"] == "disputed" else ""),
             row["rank"],
         ) for row in facts)
         hits.extend(
@@ -3346,6 +3572,39 @@ class CampaignStore:
             )
             for row in rows
         }
+
+    def story_activity(self) -> StoryActivity:
+        """Read thread timing from source turn numbers, including archived sources.
+
+        A background proposal links to its original turn, so applying it later does
+        not make an old thread look newly introduced or newly pursued.
+        """
+        with self._connect() as db:
+            stats = db.execute(
+                """SELECT COALESCE(SUM(h.status IN ('open', 'dormant')), 0) AS count,
+                          COALESCE(MAX(opened.turn_number), 0) AS opened,
+                          COALESCE(MAX(updated.turn_number), 0) AS updated
+                   FROM hooks h
+                   JOIN turns opened ON opened.id = h.opened_turn_id
+                   JOIN turns updated ON updated.id = h.last_reinforced_turn_id"""
+            ).fetchone()
+            recent = db.execute(
+                """SELECT h.*, t.turn_number
+                   FROM hooks h JOIN turns t ON t.id = h.last_reinforced_turn_id
+                   WHERE h.status IN ('open', 'dormant')
+                     AND h.last_reinforced_turn_id > h.opened_turn_id
+                   ORDER BY t.turn_number DESC, h.priority DESC, h.id LIMIT 1"""
+            ).fetchone()
+        return StoryActivity(
+            open_threads=stats['count'],
+            last_opened_turn=stats['opened'],
+            last_updated_turn=stats['updated'],
+            recent_thread=(WorldHook(
+                recent['id'], recent['title'], recent['summary'], recent['status'],
+                recent['anchor_entity_id'], recent['priority'],
+            ) if recent else None),
+            recent_thread_turn=recent['turn_number'] if recent else 0,
+        )
 
     def local_world(self, location_name: str, max_present: int = 16,
                     max_facts: int = 24, max_hooks: int = 8,
@@ -3456,8 +3715,10 @@ class CampaignStore:
                 [*subjects, max_hooks],
             ).fetchall()
 
+            history = encounter_context(db, [location_id, *(e.id for e in present)])
         return LocalWorld(
             location=entities.get(location_id),
+            history=history,
             ancestors=tuple(entities[i] for i in ancestors if i in entities),
             connections=tuple(connections[:12]),
             present=tuple(present),
@@ -3491,6 +3752,11 @@ class CampaignStore:
         useful one instead of truncating the middle of a list.
         """
         with self._connect() as db:
+            recent_hooks = db.execute(
+                """SELECT id, title, summary, status FROM hooks
+                   WHERE status IN ('open', 'dormant')
+                   ORDER BY last_reinforced_turn_id DESC LIMIT 8"""
+            ).fetchall()
             arcs = db.execute(
                 """SELECT id, title, summary, status FROM arcs
                    ORDER BY updated_at DESC LIMIT ?""",
@@ -3511,6 +3777,11 @@ class CampaignStore:
             ).fetchall() if events else []
 
         blocks: list[str] = []
+        if recent_hooks:
+            blocks.append("RECENT UNFINISHED THREADS (IDs remain valid across movement):\n"
+                          + "\n".join(
+                              f"- {row['id']} | {row['status']} | {row['title']}: {row['summary']}"
+                              for row in recent_hooks))
         if arcs:
             lines = ["STORY ARCS (larger threads; ask for one by its arc ID):"]
             lines += [
@@ -3621,7 +3892,6 @@ class CampaignStore:
                 if sources:
                     lines.append("Source turn IDs: " + ", ".join(map(str, sources)))
                     if request.include_source_excerpts:
-                        excerpt_ids.extend(sources)
                         included.update(("turn", str(turn_id)) for turn_id in sources)
                 blocks.append("\n".join(lines))
                 found += 1
@@ -3710,8 +3980,11 @@ class CampaignStore:
                 arc_ids=source_arcs,
             ))
 
+        excerpt_ids = list(dict.fromkeys(excerpt_ids))[:12]
         if excerpt_ids:
-            turns = self.turns_by_id(list(dict.fromkeys(excerpt_ids))[:12])
+            # Keep priority order: the packet builder trims long lookups from the end.
+            turns = sorted(self.turns_by_id(excerpt_ids),
+                           key=lambda turn: excerpt_ids.index(turn.id))
             found_turns = {turn.id for turn in turns}
             missing.extend(
                 f"source_turn:{turn_id}" for turn_id in excerpt_ids
@@ -3748,7 +4021,11 @@ class CampaignStore:
         arc_ids: list[str] | tuple[str, ...] = (),
         limit: int = 12,
     ) -> list[int]:
-        """Follow typed memory links back to retained source turns."""
+        """Follow typed memory links back to retained source turns.
+
+        Earlier groups win when the limit cuts the list, so a lookup that reports an
+        ended fact also returns the turns where it was made and ended.
+        """
         found: list[int] = []
 
         def add(rows) -> None:
@@ -3761,6 +4038,16 @@ class CampaignStore:
 
         with self._connect() as db:
             entities = list(dict.fromkeys(entity_ids))
+            if entities:
+                for row in self._ended_facts(db, entities):
+                    add([(row["source_turn_id"],), (row["ended_turn_id"],)])
+            events = list(dict.fromkeys(event_ids))
+            if events:
+                marks = ",".join("?" for _ in events)
+                add(db.execute(
+                    f"SELECT turn_id FROM event_sources WHERE event_id IN ({marks})",
+                    events,
+                ))
             if entities:
                 marks = ",".join("?" for _ in entities)
                 add(db.execute(
@@ -3777,13 +4064,6 @@ class CampaignStore:
                 marks = ",".join("?" for _ in facts)
                 add(db.execute(
                     f"SELECT source_turn_id FROM facts WHERE id IN ({marks})", facts
-                ))
-            events = list(dict.fromkeys(event_ids))
-            if events:
-                marks = ",".join("?" for _ in events)
-                add(db.execute(
-                    f"SELECT turn_id FROM event_sources WHERE event_id IN ({marks})",
-                    events,
                 ))
             arcs = list(dict.fromkeys(arc_ids))
             if arcs:
@@ -3811,6 +4091,8 @@ Rules:
 - For event sources, supply the turn ID and leave evidence empty. The engine attaches an
   exact retained excerpt itself.
 - Use only entity and hook IDs listed in the supplied catalogues. Never make up an ID.
+- Deadlines are not proof they were met. Compare them with accepted engine day/time;
+  if the sources do not establish timely completion, do not say it was in time.
 - If ALLOWED ENTITIES says none, return no facts. Do not use generic substitutes such as
   "world" or "player" as an ID. Events may still preserve what happened.
 - A worker fact must describe something stated in its cited source. Supply its turn ID and
@@ -3909,6 +4191,80 @@ def mandatory_state_keys(turn: TurnRecord) -> list[str]:
     return keys
 
 
+def _worker_response_format(candidate: ArchiveCandidate) -> type[StoryMemoryOutput]:
+    """Make supplied record IDs selectable values, not free-form copied strings."""
+    # Leave room for the fixed action and visibility enum values in sibling fields.
+    use_enum = len(candidate.entities) + len(candidate.hooks) + len(candidate.arcs) <= 990
+
+    def choices(name, ids):
+        if not use_enum:
+            # Structured Outputs limits total enum choices. A closed string pattern
+            # keeps the same membership constraint for a larger catalogue.
+            return Annotated[str, Field(pattern="^(?:" + "|".join(map(re.escape, ids)) + ")$")]
+        return Enum(name, {f"record_{i}": value for i, value in enumerate(ids)}, type=str)
+
+    entity_ref = choices("WorkerEntityID", [e.id for e in candidate.entities]) if candidate.entities else str
+    hook_ref = choices("WorkerHookID", [h.id for h in candidate.hooks]) if candidate.hooks else type(None)
+    entity_link = create_model("BoundEventEntity", __base__=WorkerEventEntityLink,
+                               entity_id=(entity_ref, ...))
+    fact = create_model("BoundWorkerFact", __base__=WorkerFactDraft,
+                        subject_id=(entity_ref, ...))
+    new_hook = create_model("BoundNewHook", __base__=WorkerHookDraft,
+                            action=(Literal["open"], ...), hook_id=(type(None), None),
+                            title=(str, Field(min_length=1, max_length=200)),
+                            anchor_entity_id=(entity_ref | None if candidate.entities else type(None), None))
+    hook = new_hook
+    if candidate.hooks:
+        existing_hook = create_model("BoundExistingHook", __base__=WorkerHookDraft,
+            action=(Literal["reinforce", "resolve", "abandon"], ...), hook_id=(hook_ref, ...),
+            anchor_entity_id=(entity_ref | None if candidate.entities else type(None), None))
+        hook = new_hook | existing_hook
+    arc_ref = Annotated[str, Field(pattern=r"^new:arc-[a-z0-9][a-z0-9-]{0,57}$")]
+    if candidate.arcs:
+        arc_ref = arc_ref | choices("WorkerArcID", [a.id for a in candidate.arcs])
+    event = create_model("BoundStoryEvent", __base__=StoryEventDraft,
+                         entities=(list[entity_link], Field(default_factory=list,
+                                   max_length=12 if candidate.entities else 0)),
+                         arc_ref=(arc_ref | None, None))
+    return create_model("BoundStoryMemory", __base__=StoryMemoryOutput,
+                        events=(list[event], Field(min_length=1, max_length=8)),
+                        facts=(list[fact], Field(default_factory=list,
+                               max_length=24 if candidate.entities else 0)),
+                        hooks=(list[hook], Field(default_factory=list, max_length=12)))
+
+
+def _parse_worker(client, stats, label, **kwargs):
+    started = time.perf_counter()
+    try:
+        completion = client.chat.completions.parse(**kwargs)
+        if completion.choices[0].message.parsed is None:
+            error = RuntimeError("memory worker returned no structured result")
+            error.completion = completion
+            raise error
+    except Exception as error:
+        if stats is not None:
+            stats.record_error(error, model=kwargs["model"], player_input=label,
+                               latency_ms=(time.perf_counter()-started)*1000)
+        raise
+    if stats is not None:
+        usage = getattr(completion, "usage", None)
+        input_tokens, output_tokens, cached_input_tokens = usage_counts(usage)
+        stats.record(CallRecord(
+            turn=-1,
+            player_input=label,
+            success=True,
+            failure_type=None,
+            retry_succeeded=False,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_input_tokens=cached_input_tokens,
+            latency_ms=(time.perf_counter() - started) * 1000,
+            model=kwargs["model"],
+            usage_available=usage is not None,
+        ))
+    return completion
+
+
 def compact_candidate(
     client, candidate: ArchiveCandidate, model: str, session_stats=None
 ) -> StoryMemoryOutput:
@@ -3941,36 +4297,18 @@ def compact_candidate(
         f"RELATED OPEN ARCS\n{arcs}\n\n"
         f"SOURCE TURNS\n{sources}"
     )
-    started = time.time()
-    completion = client.chat.completions.parse(
+    completion = _parse_worker(client, session_stats, "[story-memory]",
         model=model,
-        max_completion_tokens=3000,
+        max_completion_tokens=6000,
         messages=[
             {"role": "system", "content": COMPACTION_SYSTEM_PROMPT},
             {"role": "user", "content": source},
         ],
-        response_format=StoryMemoryOutput,
+        response_format=_worker_response_format(candidate),
         **reasoning_kwargs(STORY_REASONING_EFFORT),
     )
     result = completion.choices[0].message.parsed
-    if result is None:
-        raise RuntimeError("story-memory worker returned no structured result")
-    if session_stats is not None:
-        usage = getattr(completion, "usage", None)
-        input_tokens, output_tokens, cached_input_tokens = usage_counts(usage)
-        session_stats.record(CallRecord(
-            turn=-1,
-            player_input="[story-memory]",
-            success=True,
-            failure_type=None,
-            retry_succeeded=False,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cached_input_tokens=cached_input_tokens,
-            latency_ms=(time.time() - started) * 1000,
-            model=model,
-        ))
-    return result
+    return StoryMemoryOutput.model_validate(result.model_dump(mode="json"))
 
 
 ARC_SUMMARY_SYSTEM_PROMPT = """Refresh one story-arc summary from its ordered events
@@ -3996,8 +4334,7 @@ def refresh_arc_candidate(
         f"ORDERED EVENTS\n{events}\n\n"
         f"EXACT SOURCE TURNS\n{sources}"
     )
-    started = time.time()
-    completion = client.chat.completions.parse(
+    completion = _parse_worker(client, session_stats, "[arc-summary]",
         model=model,
         max_completion_tokens=1000,
         messages=[
@@ -4007,25 +4344,7 @@ def refresh_arc_candidate(
         response_format=ArcSummaryOutput,
         **reasoning_kwargs("none"),
     )
-    result = completion.choices[0].message.parsed
-    if result is None:
-        raise RuntimeError("arc-summary worker returned no structured result")
-    if session_stats is not None:
-        usage = getattr(completion, "usage", None)
-        input_tokens, output_tokens, cached_input_tokens = usage_counts(usage)
-        session_stats.record(CallRecord(
-            turn=-1,
-            player_input="[arc-summary]",
-            success=True,
-            failure_type=None,
-            retry_succeeded=False,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cached_input_tokens=cached_input_tokens,
-            latency_ms=(time.time() - started) * 1000,
-            model=model,
-        ))
-    return result
+    return completion.choices[0].message.parsed
 
 
 class CompactionWorker:
@@ -4034,14 +4353,13 @@ class CompactionWorker:
     def __init__(
         self,
         compact: Callable[
-            [ArchiveCandidate | ArcRefreshCandidate],
-            StoryMemoryOutput | ArcSummaryOutput,
+            [ArchiveCandidate | ArcRefreshCandidate | WorldReviewCandidate],
+            StoryMemoryOutput | ArcSummaryOutput | WorldReviewOutput,
         ],
     ):
         self._compact = compact
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="memory")
-        self._results: Queue[CompactionProposal] = Queue()
-        self._future: Future | None = None
+        self._future: Future[CompactionProposal] | None = None
         self._lock = threading.Lock()
 
     @property
@@ -4049,31 +4367,30 @@ class CompactionWorker:
         with self._lock:
             return self._future is not None
 
-    def submit(self, candidate: ArchiveCandidate | ArcRefreshCandidate) -> bool:
+    def submit(self, candidate: ArchiveCandidate | ArcRefreshCandidate | WorldReviewCandidate) -> bool:
         with self._lock:
             if self._future is not None:
                 return False
             self._future = self._executor.submit(self._run, candidate)
             return True
 
-    def _run(self, candidate: ArchiveCandidate | ArcRefreshCandidate) -> None:
+    def _run(
+        self, candidate: ArchiveCandidate | ArcRefreshCandidate | WorldReviewCandidate
+    ) -> CompactionProposal:
         try:
-            output = self._compact(candidate)
-            self._results.put(CompactionProposal(candidate, output))
+            return CompactionProposal(candidate, self._compact(candidate))
         except Exception as exc:
-            self._results.put(CompactionProposal(candidate, None, str(exc)))
+            return CompactionProposal(candidate, None, str(exc))
 
     def drain(self) -> list[CompactionProposal]:
-        results = []
-        while True:
-            try:
-                results.append(self._results.get_nowait())
-            except Empty:
-                break
-        if results:
-            with self._lock:
-                self._future = None
-        return results
+        with self._lock:
+            future = self._future
+            if future is None or not future.done():
+                return []
+            self._future = None
+        if future.cancelled():
+            return []
+        return [future.result()]
 
     def close(self) -> None:
         self._executor.shutdown(wait=False, cancel_futures=True)

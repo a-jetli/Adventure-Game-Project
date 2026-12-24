@@ -655,7 +655,7 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
       Living world .......... engine/fronts_*, engine/npc_ties_*,
                               engine/seasons_*, engine/rumors_*, engine/documents_*,
                               engine/npc_* (registry, temperament, focus)
-      Characters & sheets ... sheet/*, logs/character_*
+      Characters & sheets ... sheet/*
       Player surfaces ....... driver/* (banners, resilience), ui/* (themes, sky,
                               highlight, new-game form), docs/help_*
       Saves & data .......... logs/*, engine/*save*, memory/schema_*
@@ -1972,7 +1972,8 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
                     paths.append(driver._trace_path("same-slot"))
                     if (not os.path.isfile(os.path.join(root, "campaigns", "same_slot.sqlite3"))
                             or not os.path.isfile(os.path.join(root, "diagnostics", "session_stats.json"))
-                            or not os.path.isdir(os.path.join(root, "exports", "characters"))
+                            or logs.EXPORTS_DIR != os.path.join(root, "exports")
+                            or os.path.exists(os.path.join(root, "exports", "characters"))
                             or logs.load_game("same-slot") is None):
                         return False
                 return paths[0] != paths[1] and all("diagnostics" in path for path in paths)
@@ -3902,10 +3903,12 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
 
     # Old saves remain readable; the engine no longer writes this format.
 
-    # ── character sheet: export → parse → apply roundtrip, and hand-written ─────
+    # ── character sheet: SQLite save/reload + /sheet rendering ─────────────────
 
-    # Export -> parse -> apply reproduces vitality, purse, gear, and the equipped picks.
-    def sheet_roundtrip():
+    # SQLite save/reload preserves character state, and /sheet renders gear,
+    # equipped picks, deeds, active known facts, and empty defaults.
+    def sheet_save_and_render():
+        from game.engine import TrinketData
         st = _make_state(has_npc=None)
         st.player.name = "Aldric"; st.player.tone = "grim and spare"
         st.max_hp = 120; st.hp = 60; st.coin = 45; st.day = 9
@@ -3914,39 +3917,53 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
         st.armor = [ArmorData("boiled leather", 3)]
         st.equipped_armor = st.armor[0]
         st.consumables = [ConsumableData("healing draught", "heal_20", "a stoppered vial")]
+        st.trinkets = [TrinketData("brass key", "stamped 4")]
         st.quests.append(QuestData(id="q", title="The Debt", description="paid in full",
                                    status="completed"))
-        sheet = logs.parse_character_sheet(logs.format_character_sheet(st, [
-            {"text": "The bridge burned", "status": "active"}]))
-        if sheet is None:
+        orig = logs.SAVES_DIR
+        tmpdir = tempfile.mkdtemp()
+        try:
+            logs.SAVES_DIR = os.path.join(tmpdir, "saves")
+            logs.save_game(st, [], slot="sheet")
+            loaded = logs.load_game("sheet")
+        finally:
+            logs.SAVES_DIR = orig
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+        if loaded is None:
             return False
-        fresh = _make_state(has_npc=None)
-        fresh.weapons, fresh.armor, fresh.consumables = [], [], []
-        fresh.apply_character_sheet(sheet)
-        return (sheet["name"] == "Aldric" and sheet["tone"] == "grim and spare"
-                and any("The Debt" in d for d in sheet["deeds"])
-                and any("bridge burned" in d for d in sheet["deeds"])
-                and fresh.max_hp == 120 and fresh.hp == 120 and fresh.coin == 45
-                and fresh.equipped_weapon.name == "iron longsword"
-                and fresh.equipped_weapon.damage_range == 14
-                and fresh.equipped_armor.armor_value == 3
-                and fresh.consumables[0].effect == "heal_20")
-    check("sheet/export_parse_apply_roundtrip", sheet_roundtrip)
-
-    # A minimal hand-written sheet parses; everything but the name falls to defaults.
-    def sheet_handwritten():
-        text = ("# Mirabel\n\n**Background:** retired smuggler\n\n## Gear\n"
-                "- Weapon: boot knife (1-6 dmg)\n")
-        sheet = logs.parse_character_sheet(text)
-        if sheet is None:
-            return False
-        st = _make_state(has_npc=None)
-        st.apply_character_sheet(sheet)
-        no_name = logs.parse_character_sheet("just some notes, no heading") is None
-        return (sheet["name"] == "Mirabel" and sheet["coin"] is None
-                and st.coin is None                      # purse stays untracked
-                and st.equipped_weapon.name == "boot knife" and no_name)
-    check("sheet/handwritten_minimal_parses_with_defaults", sheet_handwritten)
+        reloaded, _ = loaded
+        rendered = logs.format_character_sheet(reloaded, [
+            {"text": "The bridge burned", "status": "active"},
+            {"text": "Old rumor", "status": "resolved"},
+        ])
+        empty = _make_state(has_npc=None)
+        empty.weapons, empty.armor, empty.consumables, empty.trinkets = [], [], [], []
+        empty.coin = None
+        empty_rendered = logs.format_character_sheet(empty)
+        return (reloaded.player.name == "Aldric"
+                and reloaded.player.tone == "grim and spare"
+                and reloaded.max_hp == 120 and reloaded.hp == 60
+                and reloaded.coin == 45 and reloaded.day == 9
+                and reloaded.equipped_weapon.name == "iron longsword"
+                and reloaded.equipped_weapon.damage_range == 14
+                and reloaded.equipped_armor.armor_value == 3
+                and reloaded.consumables[0].effect == "heal_20"
+                and reloaded.trinkets[0].name == "brass key"
+                and "# Aldric" in rendered
+                and "**Voice:** grim and spare" in rendered
+                and "**Vitality:** 120 HP" in rendered
+                and "**Purse:** 45" in rendered
+                and "- Weapon: iron longsword (1-14 dmg) — equipped — a soldier's blade" in rendered
+                and "- Armor: boiled leather (3 armor) — equipped" in rendered
+                and "- Consumable: healing draught [heal_20] — a stoppered vial" in rendered
+                and "- Trinket: brass key — stamped 4" in rendered
+                and "- Completed: The Debt — paid in full" in rendered
+                and "- The bridge burned" in rendered
+                and "Old rumor" not in rendered
+                and "**Purse:** —" in empty_rendered
+                and "- (empty-handed)" in empty_rendered
+                and "- (no deeds recorded yet)" in empty_rendered)
+    check("sheet/save_roundtrip_and_render", sheet_save_and_render)
 
     # ── UI data: theme integrity + filename safety ───────────────────────────
 
@@ -4005,6 +4022,8 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
     # A failing model call retries then reports in-game; the worker thread never dies.
     def call_turn_resilience():
         import game.driver as driver
+        from openai import APIConnectionError
+        import httpx
         class _UI:
             def __init__(self): self.lines = []; self.ended = []
             def add_system(self, t, instant=False): self.lines.append(t)
@@ -4016,11 +4035,11 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
         st = _make_state(has_npc=None)
         real, calls = driver.call_llm, [0]
         def always_fail(*a, **k):
-            calls[0] += 1; k["on_delta"]("partial "); raise RuntimeError("boom")
+            calls[0] += 1; k["on_delta"]("partial "); raise APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
         def flaky(*a, **k):
             calls[0] += 1
             if calls[0] == 1:
-                raise RuntimeError("boom")
+                raise APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
             class R: narrative = "fine"
             return R()
         try:
@@ -4089,28 +4108,42 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
                 and vitality and dropped)
     check("progression/milestones_grant_and_name", progression_milestones)
 
-    # Earned skills/reputation/marks ride the character sheet into a new campaign.
-    def progression_sheet_travels():
-        from game.engine import Advancement, EngineState, PlayerCharacter
+    # Earned skills/reputation/marks survive SQLite save/reload and render on /sheet.
+    def progression_save_and_sheet():
+        from game.engine import Advancement
         st = _make_state(has_npc=None)
         st.advancements = [
             Advancement("skill", "Steady hands", "earned on the docks"),
             Advancement("reputation", "Known on the docks"),
             Advancement("mark", "Wary of deep water", "went under once"),
         ]
-        sheet_text = logs.format_character_sheet(st)
-        parsed = logs.parse_character_sheet(sheet_text)
-        fresh = EngineState(player=PlayerCharacter("New", "b", "t"))
-        fresh.apply_character_sheet(parsed)
-        kinds = {a.kind: a.name for a in fresh.advancements}
-        return (len(parsed["advancements"]) == 3
-                and len(fresh.advancements) == 3
+        orig = logs.SAVES_DIR
+        tmpdir = tempfile.mkdtemp()
+        try:
+            logs.SAVES_DIR = os.path.join(tmpdir, "saves")
+            logs.save_game(st, [], slot="progression")
+            loaded = logs.load_game("progression")
+        finally:
+            logs.SAVES_DIR = orig
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+        if loaded is None:
+            return False
+        reloaded, _ = loaded
+        sheet_text = logs.format_character_sheet(reloaded)
+        kinds = {a.kind: a.name for a in reloaded.advancements}
+        return (len(reloaded.advancements) == 3
                 and kinds.get("skill") == "Steady hands"
                 and kinds.get("reputation") == "Known on the docks"
                 and kinds.get("mark") == "Wary of deep water"
-                and fresh.advancements[0].description == "earned on the docks")
-    check("progression/sheet_roundtrip_travels_between_campaigns",
-          progression_sheet_travels)
+                and reloaded.advancements[0].description == "earned on the docks"
+                and "## Skills" in sheet_text
+                and "- Steady hands — earned on the docks" in sheet_text
+                and "## Reputation" in sheet_text
+                and "- Known on the docks" in sheet_text
+                and "## Marks" in sheet_text
+                and "- Wary of deep water — went under once" in sheet_text)
+    check("progression/save_roundtrip_and_sheet_render",
+          progression_save_and_sheet)
 
     # ── capabilities (the genre-agnostic "learned to do it" layer) ──────────────
     # The model judges the fiction (was this taught? does it cost something?); the
@@ -4218,43 +4251,38 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
         return same_day and refilled and multi
     check("capability/charges_refresh_when_the_day_turns", capability_charges_refresh_on_day)
 
-    # Capabilities ride the sheet at their level; charges (today's reserve) deliberately don't.
-    def capability_sheet_travels():
-        from game.engine import EngineState, PlayerCharacter
+    # Capabilities survive SQLite save/reload (including charges) and render on /sheet
+    # with level and drain but without today's charge count.
+    def capability_save_and_sheet():
         st = _make_state(has_npc=None)
         st.grant_capability("Ice-breaking", "cut her teeth on Ndaki's rig", drains=True)
         st.grant_capability("Ice-breaking", drains=True, honor_cooldown=False)  # level 2
+        st.find_capability("Ice-breaking").charges = 1
         st.grant_capability("Forgery", "learned from a clerk", drains=False)
-        parsed = logs.parse_character_sheet(logs.format_character_sheet(st))
-        fresh = EngineState(player=PlayerCharacter("New", "b", "t"))
-        fresh.apply_character_sheet(parsed)
-        ice = fresh.find_capability("Ice-breaking")
-        forge = fresh.find_capability("Forgery")
-        return (len(parsed["capabilities"]) == 2 and len(fresh.capabilities) == 2
-                and ice.level == 2 and ice.drains and ice.max_charges == 2
+        orig = logs.SAVES_DIR
+        tmpdir = tempfile.mkdtemp()
+        try:
+            logs.SAVES_DIR = os.path.join(tmpdir, "saves")
+            logs.save_game(st, [], slot="capabilities")
+            loaded = logs.load_game("capabilities")
+        finally:
+            logs.SAVES_DIR = orig
+            import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
+        if loaded is None:
+            return False
+        reloaded, _ = loaded
+        ice = reloaded.find_capability("Ice-breaking")
+        forge = reloaded.find_capability("Forgery")
+        sheet_text = logs.format_character_sheet(reloaded)
+        return (len(reloaded.capabilities) == 2
+                and ice.level == 2 and ice.drains and ice.charges == 1 and ice.max_charges == 2
                 and ice.description == "cut her teeth on Ndaki's rig"
-                and forge.level == 1 and not forge.drains and forge.max_charges == 0)
-    check("capability/sheet_roundtrip_travels_between_campaigns", capability_sheet_travels)
-
-    # Hand-written capability lines parse tolerantly, with sane defaults.
-    def capability_handwritten_sheet():
-        from game.engine import EngineState, PlayerCharacter
-        # A player writing their own sheet gets the tolerant path: a bare line works.
-        text = ("# Kestrel\n\n## Capabilities\n"
-                "- Netrunning\n"
-                "- Clockwork tinkering (level 3, drains) — apprenticed at the foundry\n"
-                "- Celestial navigation (level 2)\n")
-        parsed = logs.parse_character_sheet(text)
-        fresh = EngineState(player=PlayerCharacter("Kestrel", "b", "t"))
-        fresh.apply_character_sheet(parsed)
-        net = fresh.find_capability("Netrunning")
-        clock = fresh.find_capability("Clockwork tinkering")
-        nav = fresh.find_capability("Celestial navigation")
-        return (net.level == 1 and not net.drains and net.max_charges == 0
-                and clock.level == 3 and clock.drains and clock.max_charges == 3
-                and clock.description == "apprenticed at the foundry"
-                and nav.level == 2 and not nav.drains and nav.max_charges == 0)
-    check("capability/handwritten_sheet_parses_with_defaults", capability_handwritten_sheet)
+                and forge.level == 1 and not forge.drains and forge.max_charges == 0
+                and "## Capabilities" in sheet_text
+                and "- Ice-breaking (level 2, drains) — cut her teeth on Ndaki's rig" in sheet_text
+                and "- Forgery (level 1) — learned from a clerk" in sheet_text
+                and "1/2" not in sheet_text and "left today" not in sheet_text)
+    check("capability/save_roundtrip_and_sheet_render", capability_save_and_sheet)
 
     # The CAN DO state line renders levels and today's reserve for the model.
     def capability_in_prompt_state():
@@ -4482,14 +4510,6 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
         finally:
             import shutil; shutil.rmtree(tmpdir, ignore_errors=True)
     check("memory/archive_keeps_source_turns", archive_keeps_sources)
-
-    # Player-authored sheets still import; no bundled starter files are needed.
-    def character_import():
-        by_paste = logs.load_sheet_source("# Ada Vane\n\n**Voice:** clipped\n**Purse:** 9")
-        bad = logs.load_sheet_source("no heading here at all")       # unparseable → None
-        return (by_paste and by_paste["name"] == "Ada Vane" and by_paste["coin"] == 9
-                and bad is None)
-    check("logs/character_import", character_import)
 
     def new_game_form_paths():
         import unittest

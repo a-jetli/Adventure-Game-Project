@@ -25,9 +25,61 @@ from dataclasses import dataclass
 INPUT_CEILING = 64_000
 SAFETY_HEADROOM = 3_200
 
+# Pacing reminders, not storage limits or automatic quests.
+STORY_STALL_TURNS = 4
+STORY_FOCUS_TURNS = 3
+STORY_THREAD_SOFT_LIMIT = 20
+
+
+def format_story_pacing(activity, current_turn: int) -> str:
+    since_new = max(0, current_turn - activity.last_opened_turn)
+    since_update = max(0, current_turn - activity.last_updated_turn)
+    lines = [
+        "STORY PACING (from saved thread records, not a score of narrative quality):",
+        f"Unfinished threads: {activity.open_threads}; soft limit: {STORY_THREAD_SOFT_LIMIT}.",
+        (f"Turns since last new thread: {since_new}." if activity.last_opened_turn
+         else f"No threads recorded in {current_turn} completed turns."),
+        f"Turns since last recorded thread development: {since_update}.",
+    ]
+    following = (activity.recent_thread is not None
+                 and current_turn - activity.recent_thread_turn < STORY_FOCUS_TURNS)
+    if following:
+        hook = activity.recent_thread
+        lines.append(f"Recently pursued thread: {hook.title} [{hook.id}]. {hook.summary}")
+        direction = (
+            "Develop this thread with a concrete response, discovery, consequence, or "
+            "obstacle. Avoid unrelated new threads while it is being pursued. Follow "
+            "an explicit change of direction in the player's current input."
+        )
+    elif activity.open_threads >= STORY_THREAD_SOFT_LIMIT:
+        direction = (
+            "Develop or revisit a relevant existing thread rather than introduce "
+            "another unrelated one. Keep real new events recorded even at this limit."
+        )
+    elif since_update >= STORY_STALL_TURNS:
+        direction = (
+            "Bring a concrete opportunity or development into this scene. Advance a "
+            "relevant existing thread, or introduce one usable new thread through a "
+            "person, event, offer, or discovery. Scenery alone is not enough."
+        )
+    elif activity.open_threads and since_new < STORY_FOCUS_TURNS:
+        direction = (
+            "Give the recently introduced threads room. Develop the player's chosen "
+            "lead instead of adding unrelated openings."
+        )
+    else:
+        direction = "Let people act on their goals and develop the situation, following the player's interests."
+    lines.append(f"Pacing direction: {direction}")
+    lines.append(
+        "Respect an explicit quiet pause or standalone factual question. These counts "
+        "do not authorize inventing prior events, forcing a quest, or deciding the "
+        "player's response. Record genuine thread engagement with its existing hook ID."
+    )
+    return "\n".join(lines)
+
 # Starting allowances. These are a policy, not a promise that a section must be
 # filled; unused space stays unused.
-SYSTEM_BUDGET = 14_000
+SYSTEM_BUDGET = 16_000  # Includes response schema, lifecycle rules, and preferences.
 INDEX_BUDGET = 7_000
 TRANSCRIPT_BUDGET = 22_000
 STATE_BUDGET = 8_000
@@ -49,6 +101,41 @@ _CHARS_PER_TOKEN = 3.6
 
 _TRIM_MARKER = "\n[... trimmed to fit the prompt budget ...]"
 
+_DOCUMENT_OPEN = "WRITTEN DOCUMENT ("
+_DOCUMENT_FULL = _DOCUMENT_OPEN + "full saved text, not a summary):"
+_DOCUMENT_PARTIAL = _DOCUMENT_OPEN + "PARTIAL, cut to fit):"
+_DOCUMENT_END = "[end of document]"
+
+# Openings of stored blocks that need their own place in the prompt. The wording
+# belongs to the store and session; an unmatched block stays where it was.
+ESSENTIAL_HEADINGS = ("DEADLINES:", "STABLE MEMORY IDS")
+THREADS_HEADING = "RECENT UNFINISHED THREADS"
+
+
+def split_blocks(blocks, headings) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Separate the blocks that open with one of these headings from the rest."""
+    return (tuple(b for b in blocks if b.startswith(headings)),
+            tuple(b for b in blocks if not b.startswith(headings)))
+
+
+def format_document(name: str, text: str) -> str:
+    return f"{_DOCUMENT_FULL}\n{name}\n{text}\n{_DOCUMENT_END}"
+
+
+def _honest_cut(text: str, end: int) -> str:
+    """Cut text without leaving a claim the remainder no longer supports."""
+    kept = text[:end]
+    # A record's hidden or disputed tag closes its line, so half a line can lie.
+    line = kept.rfind("\n") + 1
+    if end < len(text) and text[end] != "\n" and kept.startswith("- ", line):
+        kept = kept[:line]
+    start = kept.rfind(_DOCUMENT_OPEN)
+    if start > kept.rfind(_DOCUMENT_END):
+        body = kept[start:]
+        kept = kept[:start] + (body.replace(_DOCUMENT_FULL, _DOCUMENT_PARTIAL, 1)
+                               if body.startswith(_DOCUMENT_FULL) else "")
+    return kept.rstrip()
+
 
 def estimate_tokens(text: str) -> int:
     """Estimate the tokens a string costs, erring high."""
@@ -68,7 +155,7 @@ def _truncate(text: str, budget: int) -> str:
     best = suffix
     while low <= high:
         middle = (low + high) // 2
-        candidate = text[:middle].rstrip() + suffix
+        candidate = _honest_cut(text, middle) + suffix
         if estimate_tokens(candidate) <= budget:
             best = candidate
             low = middle + 1
@@ -242,6 +329,8 @@ def format_local_world(world) -> list[str]:
              f"- {world.location.label()}"]
     place += [f"- within {parent.label()}" for parent in world.ancestors]
     blocks.append("\n".join(place))
+    if world.history:
+        blocks.append(world.history)
 
     if world.connections:
         lines = ["KNOWN WAYS ON (established layout — stay consistent):"]
@@ -267,7 +356,7 @@ def format_local_world(world) -> list[str]:
                 " (DISPUTED: do not choose a version without new evidence)"
                 if fact.status == "disputed" else ""
             )
-            lines.append(f"- {subject}: {fact.text}"
+            lines.append(f"- {fact.id} | {subject}: {fact.text}"
                          + _VISIBILITY_NOTE.get(fact.visibility, "") + status)
         blocks.append("\n".join(lines))
 

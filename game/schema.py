@@ -3,18 +3,22 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from game.identity import stable_id_kind
+from game.identity import stable_id_kind, normalize_alias
+
+
+# Broad safety bounds, not combat balance. Revisit with the combat overhaul.
+MAX_COMBAT_STAT = 10_000
 
 
 class WeaponItem(BaseModel):
     name: str
-    damage_range: int
+    damage_range: int = Field(ge=1, le=MAX_COMBAT_STAT)
     description: str = ""
 
 
 class ArmorItem(BaseModel):
     name: str
-    armor_value: int
+    armor_value: int = Field(ge=0, le=MAX_COMBAT_STAT)
     description: str = ""
 
 
@@ -44,6 +48,19 @@ class InventoryUpdate(BaseModel):
     trinkets_remove: list[str] = Field(default_factory=list)
 
 
+class PurchaseProposal(BaseModel):
+    cost: int = Field(ge=0)
+    inventory: InventoryUpdate
+
+    @model_validator(mode="after")
+    def requires_received_items(self):
+        if any(getattr(self.inventory, n) for n in InventoryUpdate.model_fields if n.endswith("_remove")):
+            raise ValueError("a purchase cannot remove inventory")
+        if not any(getattr(self.inventory, n) for n in InventoryUpdate.model_fields if n.endswith("_add")):
+            raise ValueError("a purchase must include received items")
+        return self
+
+
 class Quest(BaseModel):
     id: str
     title: str
@@ -59,8 +76,9 @@ class QuestUpdate(BaseModel):
 
 
 class NPCUpdate(BaseModel):
-    id: str  # stable slug — REUSE the existing id if this NPC already exists
+    id: str = Field(description="Reuse this person's existing engine NPC ID. Do not derive a new ID from their name or use a world-memory entity ID instead.")
     name: str | None = None
+    aliases: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(default_factory=list, max_length=12)
     role: str | None = None  # archetype tag (merchant, guard, commoner, ...)
     location: str | None = None  # where they are / declared they'll be next
     disposition_delta: int = 0
@@ -77,6 +95,16 @@ class NPCUpdate(BaseModel):
     tie_note: str | None = None
     present: bool = True  # are they in the scene this turn
 
+    @field_validator("aliases")
+    @classmethod
+    def clean_aliases(cls, values):
+        cleaned = {}
+        for value in values:
+            if not value.strip():
+                raise ValueError("nickname must not be blank")
+            cleaned.setdefault(normalize_alias(value), value.strip())
+        return list(cleaned.values())
+
 
 class EnemyDescriptor(BaseModel):
     """One GROUP of identical enemies. A fight can mix several groups, which is what
@@ -85,10 +113,10 @@ class EnemyDescriptor(BaseModel):
     winds up for a heavy blow, and how readily it breaks and runs."""
     enemy_type: str
     difficulty: Literal["trivial", "easy", "medium", "hard", "deadly"]
-    count: int
-    hp: int
-    armor: int
-    damage_range: int
+    count: int = Field(ge=1)  # The combat engine already caps the spawned total.
+    hp: int = Field(ge=1, le=MAX_COMBAT_STAT)
+    armor: int = Field(ge=0, le=MAX_COMBAT_STAT)
+    damage_range: int = Field(ge=1, le=MAX_COMBAT_STAT)
     # What the player reads on the panel. Give each group a distinct one in a mixed
     # fight ("bandit archer" vs "bandit brute"); falls back to enemy_type.
     name: str | None = None
@@ -120,6 +148,7 @@ class ActionAdjudication(BaseModel):
     # Naming one the character hasn't established makes the attempt fizzle: the engine
     # checks, so don't invent one to be generous.
     capability_used: str | None = None
+
     # Which enemy it lands on, by the exact id from the roster. Null for something that
     # hits no one in particular.
     target_id: str | None = None
@@ -189,29 +218,30 @@ class ConditionGrant(BaseModel):
 
 
 class StateChanges(BaseModel):
-    location: str | None = None
+    location: str | None = Field(default=None, description="Final named place the player physically reaches this turn. Required for movement, including move-and-talk and previously known places. Null only when they remain in the same place.")
     location_is_new: bool = False
     location_type: str | None = None  # archetype tag, set when location_is_new
     location_summary: str | None = None  # short gist of the place; tooltip + log header
     from_direction: str | None = None  # how the player travelled here from the last place
     inventory: InventoryUpdate = Field(default_factory=InventoryUpdate)
+    purchases: list[PurchaseProposal] = Field(default_factory=list, max_length=8)
     npcs: list[NPCUpdate] = Field(default_factory=list)
     combat_triggered: bool = False
     # One entry per distinct KIND of enemy in the fight. Several entries = a mixed
     # group. Leave empty when combat_triggered is false.
     encounters: list[EnemyDescriptor] = Field(default_factory=list)
     action_type: Literal["none", "short", "medium", "long"] = "none"
-    # Set ONLY when the action explicitly waits/rests/sleeps until a named time of day
+    # Set ONLY when the action explicitly waits/rests/sleeps until a label or HH:MM
     # (e.g. "I wait until morning", "we make camp for the night"). Jumps the clock forward
     # to that time of day; otherwise leave null and let action_type advance time normally.
     set_time_of_day: Literal[
         "early morning", "morning", "midday", "afternoon", "evening", "night", "deep night"
-    ] | None = None
+    ] | Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")] | None = None
     # Whole DAYS that pass this turn, for waits/rests/travel longer than a single night
     # ("I wait a week" → 7; "455 hours" → 18). Leave 0 for anything inside one day —
     # action_type / set_time_of_day handle the clock. Pair it with set_time_of_day to
     # land on the right time of day at the far end of the jump.
-    advance_days: int = 0
+    advance_days: int = Field(default=0, ge=0)
     hp_delta: int = 0
     # Money changing hands THIS turn (positive = the player gains). Set it only when
     # coin actually moves — payment, loot, a purse lifted, a toll. 0 otherwise.
@@ -246,6 +276,19 @@ class StateChanges(BaseModel):
     # spend one use from their reserve. Null when they used nothing, or when it doesn't
     # drain. Never set it for something they don't have.
     capability_used: str | None = None
+
+
+    @model_validator(mode="after")
+    def purchase_payment_is_not_duplicated(self):
+        if self.purchases and self.coin_delta:
+            raise ValueError("purchase cost replaces coin_delta; do not charge twice")
+        ordinary = {(n, item.name) for n in InventoryUpdate.model_fields if n.endswith("_add")
+                    for item in getattr(self.inventory, n)}
+        bought = {(n, item.name) for p in self.purchases for n in InventoryUpdate.model_fields
+                  if n.endswith("_add") for item in getattr(p.inventory, n)}
+        if ordinary & bought:
+            raise ValueError("purchased items must not also appear in ordinary additions")
+        return self
 
 
 TemporaryEntityID = Annotated[
@@ -304,6 +347,10 @@ class FactProposal(BaseModel):
     subject_ref: Annotated[str, Field(max_length=80)] | None = None
     text: Annotated[str, Field(max_length=1000)] = ""
     visibility: Literal["known", "hinted", "hidden"] = "known"
+    due_day: int | None = Field(default=None, ge=1)
+    due_time: Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")] | None = None
+    expires_at_deadline: bool = False
+    end_on_acquisition_ref: str | None = None
 
     @field_validator("subject_ref")
     @classmethod
@@ -321,6 +368,14 @@ class FactProposal(BaseModel):
 
     @model_validator(mode="after")
     def action_has_the_right_fields(self):
+        if (self.due_day is None) != (self.due_time is None):
+            raise ValueError("a deadline needs both day and HH:MM")
+        if self.expires_at_deadline and self.due_day is None:
+            raise ValueError("expiration requires a deadline")
+        if self.end_on_acquisition_ref is not None and not _is_entity_reference(self.end_on_acquisition_ref):
+            raise ValueError("acquisition requires an entity reference")
+        if self.action != "establish" and (self.due_day is not None or self.expires_at_deadline or self.end_on_acquisition_ref is not None):
+            raise ValueError("lifecycle rules belong to a newly established fact")
         if self.action == "establish":
             if self.fact_ref is not None:
                 raise ValueError("a new fact cannot already have a stable fact ID")

@@ -1,8 +1,21 @@
 import json
 import os
 import threading
+import tempfile
+import statistics
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
+from game.api_errors import error_details
+
+
+def _usage_value(record, name, default=0):
+    return record.get(name, default) if isinstance(record, dict) \
+        else getattr(record, name, default)
+
+
+def usage_reasoning_tokens(usage) -> int:
+    details = _usage_value(usage, "completion_tokens_details", None)
+    return int(_usage_value(details, "reasoning_tokens") or 0)
 
 
 def usage_counts(usage) -> tuple[int, int, int]:
@@ -10,17 +23,10 @@ def usage_counts(usage) -> tuple[int, int, int]:
     if usage is None:
         return 0, 0, 0
 
-    def value(record, name, default=0):
-        return record.get(name, default) if isinstance(record, dict) \
-            else getattr(record, name, default)
-
-    input_tokens = int(value(usage, "prompt_tokens") or 0)
-    output_tokens = int(value(usage, "completion_tokens") or 0)
-    details = value(usage, "prompt_tokens_details", None)
-    if isinstance(details, dict):
-        cached_tokens = int(details.get("cached_tokens", 0) or 0)
-    else:
-        cached_tokens = int(getattr(details, "cached_tokens", 0) or 0)
+    input_tokens = int(_usage_value(usage, "prompt_tokens") or 0)
+    output_tokens = int(_usage_value(usage, "completion_tokens") or 0)
+    details = _usage_value(usage, "prompt_tokens_details", None)
+    cached_tokens = int(_usage_value(details, "cached_tokens") or 0)
     return input_tokens, output_tokens, min(input_tokens, cached_tokens)
 
 # The stats file path lives under the shared data root (GAME_DATA_DIR-aware); it's
@@ -46,6 +52,14 @@ class CallRecord:
     prompt_sections: dict[str, int] | None = None
     stream_requested: bool = False
     first_narrative_ms: float | None = None  # API prose arrival, before UI animation.
+    first_content_ms: float | None = None  # First API content delta, including JSON prefix.
+    reasoning_tokens: int = 0
+    request_id: str | None = None
+    status_code: int | None = None
+    error_code: str | None = None
+    usage_available: bool = True
+    response_mode: str | None = None
+    call_stage: str = "initial"
 
 
 @dataclass
@@ -59,10 +73,12 @@ class RetrievalRecord:
     estimated_tokens: int
     empty: bool
     oversized: bool
+    latency_ms: float = 0
 
 
 @dataclass
 class SessionStats:
+    durable: bool = False
     session_start: str = field(default_factory=lambda: datetime.now().isoformat())
     calls: list[CallRecord] = field(default_factory=list)
     retrievals: list[RetrievalRecord] = field(default_factory=list)
@@ -87,10 +103,29 @@ class SessionStats:
                 self.failed_calls += 1
             if record.retry_succeeded:
                 self.retry_successes += 1
+            if self.durable:
+                try:
+                    self.flush()
+                except OSError:
+                    pass  # Diagnostics must not invalidate a completed turn.
+
+    def record_error(self, error, *, model, player_input, latency_ms, turn=-1):
+        usage = getattr(getattr(error, "completion", None), "usage", None)
+        input_tokens, output_tokens, cached = usage_counts(usage)
+        self.record(CallRecord(turn=turn, player_input=player_input, success=False,
+            failure_type=type(error).__name__, retry_succeeded=False,
+            input_tokens=input_tokens, output_tokens=output_tokens,
+            cached_input_tokens=cached, latency_ms=latency_ms, model=model,
+            usage_available=usage is not None, **error_details(error)))
 
     def record_retrieval(self, record: RetrievalRecord):
         with self.lock:
             self.retrievals.append(record)
+            if self.durable:
+                try:
+                    self.flush()
+                except OSError:
+                    pass
 
     def summary(self) -> str:
         with self.lock:
@@ -106,6 +141,9 @@ class SessionStats:
                 f"  Output tokens:   {self.total_output_tokens:,}",
                 f"  Cached input:    {self.total_cached_input_tokens:,}",
             ]
+            missing_usage = sum(not call.usage_available for call in self.calls)
+            if missing_usage:
+                lines.append(f"  Usage unavailable for {missing_usage} calls; token totals are incomplete.")
 
             # failure breakdown
             failure_types: dict[str, int] = {}
@@ -121,6 +159,11 @@ class SessionStats:
             # Background memory calls use turn -1 and would dilute the signal; this is
             # meant to answer "is the per-turn prompt growing as the campaign ages?"
             turn_calls = [c for c in self.calls if c.turn >= 0]
+            initial = [c for c in turn_calls if c.success and c.call_stage == "initial"]
+            if initial:
+                requests = sum(c.response_mode == "request_memory" for c in initial)
+                lines.append(f"  Initial memory requests: {requests}/{len(initial)} responses")
+                lines.append(f"  Median initial API time: {statistics.median(c.latency_ms for c in initial)/1000:.2f}s")
             if len(turn_calls) >= 4 and turn_calls[0].input_tokens:
                 mid = len(turn_calls) // 2
                 first_half_avg = sum(c.input_tokens for c in turn_calls[:mid]) / mid
@@ -157,6 +200,9 @@ class SessionStats:
                     f"  Memory requests:   {len(self.retrievals)} "
                     f"({empty} empty, {ambiguous} ambiguous, {oversized} oversized)"
                 )
+                measured_lookups = [r.latency_ms for r in self.retrievals if r.latency_ms > 0]
+                if measured_lookups:
+                    lines.append(f"  Median local lookup: {statistics.median(measured_lookups):.2f}ms")
 
             return "\n".join(lines)
 
@@ -176,5 +222,16 @@ class SessionStats:
                 "failed_calls": self.failed_calls,
                 "retry_successes": self.retry_successes,
             }
-            with open(logs.STATS_FILE, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                    dir=os.path.dirname(logs.STATS_FILE), prefix=".stats-", delete=False) as f:
+                    temporary = f.name
+                    json.dump(data, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(temporary, logs.STATS_FILE)
+                temporary = None
+            finally:
+                if temporary is not None:
+                    os.unlink(temporary)

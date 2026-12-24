@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, replace
 
+from game import config, world
 from game.engine import EngineState
+from game.identity import normalize_alias
 from game.memory import (
     ArcRefreshCandidate,
     CampaignStore,
@@ -18,11 +21,19 @@ from game.memory import (
 from game.packet import (
     MEMORY_BUDGET,
     estimate_tokens,
+    format_document,
     format_local_world,
     format_relevant_quests,
+    format_story_pacing,
 )
 from game.schema import NarratorMemoryProposals
 from game.stats import RetrievalRecord
+
+
+def _held_item_names(state: EngineState) -> list[str]:
+    items = [*state.weapons, *state.armor, *state.consumables, *state.trinkets]
+    return [item.name for item in items
+            if item.name and item.name.casefold() not in {"fists", "none"}]
 
 
 def _state_entity_records(state: EngineState) -> list[tuple[str, str, tuple[str, ...]]]:
@@ -32,19 +43,13 @@ def _state_entity_records(state: EngineState) -> list[tuple[str, str, tuple[str,
         places.add(source)
         places.update(connections.values())
     places.update(npc.location for npc in state.npcs.values() if npc.location)
-
-    records = [("location", name, ()) for name in sorted(places) if name]
+    records = [("location", name, ()) for name in sorted(places)
+               if name and normalize_alias(name) != "unknown"]
     records.extend(
-        ("person", npc.name, (npc.id,))
+        ("person", npc.name, (npc.id, *npc.aliases))
         for npc in state.npcs.values() if npc.name
     )
-    items = [
-        *state.weapons, *state.armor, *state.consumables, *state.trinkets,
-    ]
-    records.extend(
-        ("item", item.name, ()) for item in items
-        if item.name and item.name.casefold() not in {"fists", "none"}
-    )
+    records.extend(("item", name, ()) for name in _held_item_names(state))
     return records
 
 
@@ -54,7 +59,7 @@ def _format_state_entity_ids(state: EngineState, identities: dict) -> str:
     def add(kind: str, name: str | None) -> None:
         if not name:
             return
-        entity_id = identities.get((kind, " ".join(name.casefold().split())))
+        entity_id = identities.get((kind, normalize_alias(name)))
         if entity_id and (name, entity_id) not in names:
             names.append((name, entity_id))
 
@@ -67,9 +72,8 @@ def _format_state_entity_ids(state: EngineState, identities: dict) -> str:
         add("person", npc.name)
     if state.active_npc and state.active_npc in state.npcs:
         add("person", state.npcs[state.active_npc].name)
-    for item in [*state.weapons, *state.armor, *state.consumables, *state.trinkets]:
-        if item.name.casefold() not in {"fists", "none"}:
-            add("item", item.name)
+    for name in _held_item_names(state):
+        add("item", name)
     if not names:
         return ""
     return (
@@ -91,6 +95,7 @@ class CampaignContext:
     transcript: tuple[str, ...] = ()
     world: tuple[str, ...] = ()
     retrieved: str = ""
+    pacing: str = ""
 
     def with_turn(self, block: str) -> "CampaignContext":
         """Add the turn just played, for a follow-up call inside the same turn."""
@@ -119,17 +124,18 @@ class GameSession:
         self._session_stats = session_stats
         self._background_messages: list[str] = []
         self.store.recover_interrupted_jobs()
-        self._worker = CompactionWorker(
-            lambda candidate: (
-                refresh_arc_candidate(
-                    client, candidate, model=model, session_stats=session_stats
-                )
-                if isinstance(candidate, ArcRefreshCandidate)
-                else compact_candidate(
-                    client, candidate, model=model, session_stats=session_stats
-                )
-            )
-        )
+        self._reviews_enabled = client is not None and config.WORLD_REVIEWS
+
+        def run_job(candidate):
+            if isinstance(candidate, world.WorldReviewCandidate):
+                run = world.propose_world_review
+            elif isinstance(candidate, ArcRefreshCandidate):
+                run = refresh_arc_candidate
+            else:
+                run = compact_candidate
+            return run(client, candidate, model=model, session_stats=session_stats)
+
+        self._worker = CompactionWorker(run_job)
 
     def save(self) -> None:
         data = self._serialize_state(self.state)
@@ -155,7 +161,7 @@ class GameSession:
             aftermath=aftermath,
             narrator_memory=narrator_memory,
         )
-        self._schedule_background()
+        self._schedule_background(committed_turn=self.state.session_turn)
         return turn_id
 
     def prepare_memory(
@@ -168,6 +174,7 @@ class GameSession:
 
         The local world packet is reached by stable ID from the current location,
         so nothing arrives here because two sentences happened to share a word.
+        Records the narrator asked for come first, then what the input points at.
         """
         identities = self.store.ensure_entities(_state_entity_records(self.state))
         world = self.store.local_world(self.state.location)
@@ -178,17 +185,50 @@ class GameSession:
         quests = format_relevant_quests(self.state.quests, world)
         if quests:
             world_blocks.append(quests)
-        if not retrieved and player_input.strip():
-            retrieved = self.store.automatic_recall(player_input)
+        if player_input.strip():
+            named = self.store.resolve_mentions(player_input)
+            # A recorded exit can identify the destination without its proper name.
+            for direction, place in self.state.connections_from(self.state.location).items():
+                target = identities.get(("location", normalize_alias(place)))
+                if target and target not in named and direction not in {"", "in", "on", "to"} and re.search(
+                        rf"(?<!\w){re.escape(direction)}(?!\w)", player_input, re.I):
+                    named.append(target)
+            held = [identities[key] for name in _held_item_names(self.state)
+                    if (key := ("item", normalize_alias(name))) in identities]
+            focus = [*named, *(e.id for e in world.present if e.id not in held)]
+            retrieved = "\n\n".join(part for part in (
+                retrieved, self.store.linked_memory(named),
+                self.store.carried_context(focus, [item for item in held if item not in named]),
+            ) if part)
+        deadlines = self.store.deadline_context(self.state.day, self.state.time_of_day)
+        if deadlines:
+            world_blocks.append(deadlines)
         return CampaignContext(
             index=tuple(self.store.campaign_index()),
             transcript=tuple(format_recent_transcript(self.store.recent_turns())),
             world=tuple(world_blocks),
             retrieved=retrieved,
+            pacing=format_story_pacing(self.store.story_activity(), self.state.session_turn),
         )
 
     def retrieve(self, request) -> str:
+        started = time.perf_counter()
         result = self.store.retrieve_request(request)
+        requested, incidental = [], []
+        for item in self.state.trinkets:
+            if not item.text:
+                continue
+            if (self.store.resolve_alias(item.name, kind="item") in request.entity_ids
+                    or any(query.casefold() in item.name.casefold()
+                           for query in request.queries if query.strip())):
+                requested.append(format_document(item.name, item.text))
+            elif request.include_source_excerpts:
+                incidental.append(format_document(item.name, item.text))
+        if requested or incidental:
+            # A long result is cut from its tail, so requested writing goes first.
+            result = replace(
+                result, text="\n\n".join([*requested, result.text, *incidental]),
+                found_records=result.found_records + len(requested) + len(incidental))
         estimated_tokens = estimate_tokens(result.text)
         if self._session_stats is not None:
             self._session_stats.record_retrieval(RetrievalRecord(
@@ -207,6 +247,7 @@ class GameSession:
                 estimated_tokens=estimated_tokens,
                 empty=result.found_records == 0,
                 oversized=estimated_tokens > MEMORY_BUDGET,
+                latency_ms=(time.perf_counter() - started) * 1000,
             ))
         return result.text
 
@@ -215,7 +256,7 @@ class GameSession:
             return False
         self.store.requeue_retryable_jobs()
         self.store.queue_compaction_job()
-        candidate = self.store.claim_background_job()
+        candidate = self.store.claim_background_job(include_world=self._reviews_enabled)
         if candidate is None:
             return False
         try:
@@ -227,9 +268,11 @@ class GameSession:
         self.store.release_background_job(candidate.job_id)
         return False
 
-    def _schedule_background(self) -> None:
+    def _schedule_background(self, committed_turn: int = 0) -> None:
         """Scheduling is separate from the turn transaction that already succeeded."""
         try:
+            if self._reviews_enabled and committed_turn and committed_turn % world.REVIEW_INTERVAL == 0:
+                world.queue_world_review(self.store)
             self.start_compaction_if_needed()
         except Exception as exc:
             self._background_messages.append(
@@ -239,9 +282,16 @@ class GameSession:
             )
 
     def apply_background_results(self) -> list[str]:
+        return self._accept_finished(schedule=True)
+
+    def _accept_finished(self, *, schedule: bool) -> list[str]:
         messages = []
         had_failure = False
         for proposal in self._worker.drain():
+            if isinstance(proposal.candidate, world.WorldReviewCandidate):
+                if not world.apply_world_review(self.store, proposal):
+                    messages.append("World review failed or was stale. No changes applied.")
+                continue
             is_arc = isinstance(proposal.candidate, ArcRefreshCandidate)
             if proposal.error:
                 self.store.fail_background_job(
@@ -283,7 +333,7 @@ class GameSession:
                     "Rejected stale or incomplete story memory."
                 )
                 had_failure = True
-        if not had_failure:
+        if schedule and not had_failure:
             self._schedule_background()
         messages.extend(self._background_messages)
         self._background_messages.clear()
@@ -307,3 +357,4 @@ class GameSession:
 
     def close(self) -> None:
         self._worker.close()
+        self._accept_finished(schedule=False)

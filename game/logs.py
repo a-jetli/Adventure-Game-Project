@@ -22,11 +22,9 @@ def set_data_dir(root: str) -> None:
     """Point all save/log/book/stat paths at `root`. Reassigns the module globals so
     functions here (and `logs.X` references elsewhere) pick up the new location."""
     global DATA_DIR, LOGS_DIR, SAVES_DIR, DEBUG_FILE, STATS_FILE, EXPORTS_DIR, DIAGNOSTICS_DIR
-    global CHARACTERS_DIR
     DATA_DIR = root
     EXPORTS_DIR = os.path.join(root, "exports")
     DIAGNOSTICS_DIR = LOGS_DIR = os.path.join(root, "diagnostics")
-    CHARACTERS_DIR = os.path.join(EXPORTS_DIR, "characters")
     SAVES_DIR = os.path.join(root, "campaigns")
     DEBUG_FILE = os.path.join(DIAGNOSTICS_DIR, "debug_narrative.txt")
     STATS_FILE = os.path.join(DIAGNOSTICS_DIR, "session_stats.json")
@@ -37,7 +35,7 @@ def set_data_dir(root: str) -> None:
 set_data_dir(os.environ.get("GAME_DATA_DIR", "data"))
 
 def init_logs():
-    for directory in [DIAGNOSTICS_DIR, SAVES_DIR, CHARACTERS_DIR]:
+    for directory in [DIAGNOSTICS_DIR, SAVES_DIR]:
         os.makedirs(directory, exist_ok=True)
 
 
@@ -104,6 +102,7 @@ def _state_to_dict(state: EngineState, _unused_recent_transcript: list[str] | No
                 "disposition": r.disposition, "description": r.description,
                 "voice": r.voice, "temperament": r.temperament,
                 "ties": r.ties, "last_seen_turn": r.last_seen_turn,
+                "aliases": r.aliases,
             }
             for npc_id, r in state.npcs.items()
         },
@@ -280,6 +279,7 @@ def state_from_dict(data: dict) -> tuple[EngineState, list[str]]:
             description=r.get("description", ""), voice=r.get("voice", ""),
             temperament=r.get("temperament", ""),
             ties=r.get("ties", []),
+            aliases=r.get("aliases", []),
             last_seen_turn=r.get("last_seen_turn", 0),
         )
         for npc_id, r in data.get("npcs", {}).items()
@@ -290,6 +290,10 @@ def state_from_dict(data: dict) -> tuple[EngineState, list[str]]:
 
     eq_w = data.get("equipped_weapon", {"name": "fists", "damage_range": 4, "description": ""})
     eq_a = data.get("equipped_armor", {"name": "none", "armor_value": 0, "description": ""})
+    equipped_weapon = WeaponData(name=eq_w["name"], damage_range=eq_w["damage_range"], description=eq_w.get("description", ""))
+    equipped_weapon = next((w for w in weapons if w == equipped_weapon), equipped_weapon)
+    equipped_armor = ArmorData(name=eq_a["name"], armor_value=eq_a["armor_value"], description=eq_a.get("description", ""))
+    equipped_armor = next((a for a in armor if a == equipped_armor), equipped_armor)
 
     state = EngineState(
         player=player,
@@ -307,8 +311,8 @@ def state_from_dict(data: dict) -> tuple[EngineState, list[str]]:
         armor=armor,
         consumables=consumables,
         trinkets=trinkets,
-        equipped_weapon=WeaponData(name=eq_w["name"], damage_range=eq_w["damage_range"], description=eq_w.get("description", "")),
-        equipped_armor=ArmorData(name=eq_a["name"], armor_value=eq_a["armor_value"], description=eq_a.get("description", "")),
+        equipped_weapon=equipped_weapon,
+        equipped_armor=equipped_armor,
         quests=quests,
         effects=effects,
         visited_locations=data["visited_locations"],
@@ -350,15 +354,7 @@ def _slugify(text: str) -> str:
     return slug
 
 
-# ── character sheets (portable between campaigns) ──────────────────────────────
-# A character sheet is ONE hand-editable markdown file: who the character is, what
-# they carry, and what they've done. `export_character` writes it from live state;
-# `parse_character_sheet` reads one back (tolerant — players can write their own
-# from scratch, and any missing part just falls to defaults). Only the CHARACTER
-# travels: identity, vitality, purse, gear, deeds. The world they played in stays
-# behind — a new campaign starts clean (deeds ride along as backstory text).
-
-import re as _re
+# ── character sheet display (/sheet) ───────────────────────────────────────────
 
 
 def format_character_sheet(state, known_facts=()) -> str:
@@ -402,8 +398,7 @@ def format_character_sheet(state, known_facts=()) -> str:
             lines += [f"- {a.name}" + (f" — {a.description}" if a.description else "")
                       for a in got]
 
-    # What they learned to DO travels too. Charges deliberately don't: they're a
-    # today's-reserve number the engine refills, not part of who the character is.
+    # Capabilities show level and drain, not today's remaining charges.
     if state.capabilities:
         lines += ["", "## Capabilities"]
         for c in state.capabilities:
@@ -426,134 +421,3 @@ def format_character_sheet(state, known_facts=()) -> str:
         f"- Day {state.day}, turn {state.session_turn}, at {state.location}",
     ]
     return "\n".join(lines)
-
-
-def export_character(state, known_facts=()) -> str:
-    """Write the character sheet to characters/<name>.md and return the path.
-    Re-exporting the same character updates their sheet in place."""
-    os.makedirs(CHARACTERS_DIR, exist_ok=True)
-    path = os.path.join(CHARACTERS_DIR, _slugify(state.player.name or "wanderer") + ".md")
-    with FILE_LOCK:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(format_character_sheet(state, known_facts) + "\n")
-    return path
-
-
-def load_sheet_source(source: str) -> dict | None:
-    """Resolve an import source into a parsed sheet dict. `source` is either a path
-    to a `.md` file OR the pasted contents of a sheet. Returns None if it can't be
-    read or parsed (only the `# Name` heading is required). Used by the new-game
-    import flow to validate a file path or a paste in one call."""
-    source = (source or "").strip()
-    if not source:
-        return None
-    # A short single-line source that names a readable file → read it; anything
-    # multi-line (or long) is treated as the pasted sheet itself.
-    if "\n" not in source and len(source) < 512:
-        candidate = os.path.expanduser(source)
-        if os.path.isfile(candidate):
-            try:
-                with open(candidate, "r", encoding="utf-8") as f:
-                    source = f.read()
-            except OSError:
-                return None
-    return parse_character_sheet(source)
-
-
-def parse_character_sheet(text: str) -> dict | None:
-    """Parse a sheet back into a plain dict for `EngineState.apply_character_sheet`
-    and character creation. Tolerant of hand-written sheets: only the `# Name`
-    heading is required; unknown lines are ignored, missing parts default."""
-    m = _re.search(r"^# +(.+?)\s*$", text, _re.MULTILINE)
-    if not m:
-        return None
-    sheet: dict = {"name": m.group(1), "background": "", "tone": "", "max_hp": 0,
-                   "coin": None, "weapons": [], "armor": [], "consumables": [],
-                   "trinkets": [], "deeds": [], "advancements": [], "capabilities": [],
-                   "equipped_weapon": None, "equipped_armor": None}
-    # "## Skills" / "## Reputation" / "## Marks" → earned things that travel.
-    _ADV_SECTIONS = {"skills": "skill", "reputation": "reputation", "marks": "mark"}
-
-    def tail_parts(tail):
-        """'— equipped — a stoppered vial' → (equipped?, description)."""
-        parts = [p.strip() for p in _re.split(r"\s+—\s+|\s+--\s+", " " + tail) if p.strip()]
-        equipped = any(p.lower() == "equipped" for p in parts)
-        desc = "; ".join(p for p in parts if p.lower() != "equipped")
-        return equipped, desc
-
-    section = ""
-    for raw in text.splitlines():
-        line = raw.strip()
-        if line.startswith("## "):
-            section = line[3:].strip().lower()
-            continue
-        kv = _re.match(r"^\*\*([A-Za-z /]+):\*\*\s*(.*)$", line)
-        if kv:
-            key, val = kv.group(1).strip().lower(), kv.group(2).strip()
-            if key == "background":
-                sheet["background"] = val
-            elif key in ("voice", "tone", "voice / tone"):
-                sheet["tone"] = val
-            elif key == "vitality":
-                n = _re.search(r"\d+", val)
-                sheet["max_hp"] = int(n.group()) if n else 0
-            elif key == "purse":
-                n = _re.search(r"\d+", val)
-                sheet["coin"] = int(n.group()) if n else None
-            continue
-        if not line.startswith("- "):
-            continue
-        item = line[2:]
-        w = _re.match(r"(?i)^weapons?:\s*(.+?)\s*\(1-(\d+)\s*dmg\)(.*)$", item)
-        if w:
-            equipped, desc = tail_parts(w.group(3))
-            sheet["weapons"].append({"name": w.group(1), "damage_range": int(w.group(2)),
-                                     "description": desc})
-            if equipped:
-                sheet["equipped_weapon"] = w.group(1)
-            continue
-        a = _re.match(r"(?i)^armou?r:\s*(.+?)\s*\((\d+)\s*armor\)(.*)$", item)
-        if a:
-            equipped, desc = tail_parts(a.group(3))
-            sheet["armor"].append({"name": a.group(1), "armor_value": int(a.group(2)),
-                                   "description": desc})
-            if equipped:
-                sheet["equipped_armor"] = a.group(1)
-            continue
-        c = _re.match(r"(?i)^consumables?:\s*(.+?)\s*\[([^\]]*)\](.*)$", item)
-        if c:
-            _, desc = tail_parts(c.group(3))
-            sheet["consumables"].append({"name": c.group(1), "effect": c.group(2).strip(),
-                                         "description": desc})
-            continue
-        t = _re.match(r"(?i)^trinkets?:\s*(.+?)(?:\s+—\s+(.*))?$", item)
-        if t:
-            sheet["trinkets"].append({"name": t.group(1).strip(),
-                                      "description": (t.group(2) or "").strip()})
-            continue
-        if section in _ADV_SECTIONS:
-            name, _, desc = item.partition(" — ")
-            if name.strip():
-                sheet["advancements"].append({"kind": _ADV_SECTIONS[section],
-                                              "name": name.strip(),
-                                              "description": desc.strip()})
-            continue
-        if section.startswith("capabilit"):
-            # "- Ice-breaking (level 2, drains) — cut her teeth on Ndaki's rig"
-            # Hand-written sheets can write just "- Ice-breaking": level defaults to 1,
-            # no pool, no description.
-            head, _, desc = item.partition(" — ")
-            c = _re.match(r"(?i)^(.*?)\s*(?:\(\s*level\s*(\d+)\s*(,\s*drains)?\s*\))?\s*$",
-                          head.strip())
-            name = (c.group(1) if c else head).strip()
-            if name:
-                sheet["capabilities"].append({
-                    "name": name,
-                    "level": max(1, int(c.group(2))) if (c and c.group(2)) else 1,
-                    "drains": bool(c and c.group(3)),
-                    "description": desc.strip(),
-                })
-            continue
-        if section.startswith("deeds") and "(no deeds" not in item:
-            sheet["deeds"].append(item)
-    return sheet

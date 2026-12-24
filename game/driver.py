@@ -15,22 +15,24 @@ import os
 import random
 import threading
 import time
-from openai import RateLimitError
 from game import config
+from game.api_errors import retryable, retry_delay, failure_message
 from game.engine import EngineState, PlayerCharacter, DEFAULT_SETTING, DEFAULT_TONE
+from game.identity import normalize_alias
 from game.stats import SessionStats
 from game import logs   # for the live data-root paths (GAME_DATA_DIR-aware)
 from game.logs import (
-    init_logs, save_game, load_game, _state_to_dict, state_from_dict,
+    init_logs, load_game, _state_to_dict, state_from_dict,
     list_saves, delete_save,
     format_character_sheet,
 )
 from game.uikit import PAUSE_SENTINEL, GameUIProtocol
+from game.uikit import CallControl
+from types import SimpleNamespace
 from game.combat import CombatInterface, run_combat
 from game.game_logic import (
     handle_local_command, call_llm, load_system_prompt,
     format_inventory_display, SEED_INSTRUCTION, _disposition_word,
-    format_npc_directory, format_world_map, format_world_chronicle, format_quest_log,
     run_adjudication, classify_situation,
     PLAY_AS_ACTION,
 )
@@ -53,7 +55,7 @@ except ImportError:
     trace = _NoTrace()
 
 
-session_stats = SessionStats()
+session_stats = SessionStats(durable=True)
 
 def _trace_path(slot: str) -> str:
     """Per-slot trace file for a logged save, namespaced by slot so no cross-save bleed."""
@@ -177,20 +179,59 @@ def _entity_info_for_ui(state: EngineState, store=None) -> dict[str, str]:
 
     if store is not None:
         facts = store.known_facts()
-        for kind, name, alias in (
-            [("person", rec.name, rec.id) for rec in state.npcs.values()]
-            + [("location", name, name) for name in _known_places(state)]
-        ):
-            entity_id = store.resolve_alias(alias, kind=kind)
-            if entity_id is None:
-                entity_id = store.resolve_alias(name, kind=kind)
+        targets = [
+            (rec.name, _resolve_npc_entity(store, rec))
+            for rec in state.npcs.values() if rec.name
+        ] + [
+            (name, store.resolve_alias(name, kind="location"))
+            for name in _known_places(state)
+        ]
+        for name, entity_id in targets:
+            if not entity_id or name not in info:
+                continue
             notes = [f for f in facts if f["subject_id"] == entity_id][:2]
-            if name in info and notes:
+            if notes:
                 info[name] += "\n" + "\n".join(
                     f["text"] + (" [disputed]" if f["status"] == "disputed" else "")
                     for f in notes
                 )
     return info
+
+
+def _resolve_npc_entity(store, rec) -> str | None:
+    return (
+        store.resolve_alias(rec.id, kind="person")
+        or store.resolve_alias(rec.name, kind="person")
+    )
+
+
+def _npc_aliases_for_ui(state: EngineState, store=None) -> dict[str, str]:
+    """Map unique saved NPC aliases to canonical names without guessing collisions."""
+    taken = {
+        normalize_alias(name)
+        for name in (
+            [state.player.name]
+            + _known_places(state)
+            + _all_items_for_ui(state)
+            + _known_npcs_for_ui(state)
+        )
+        if name
+    }
+    owners = {}
+    for rec in state.npcs.values():
+        for alias in rec.aliases:
+            key = normalize_alias(alias)
+            if len(key) >= 3 and key not in taken:
+                owners[key] = rec if owners.get(key, rec) is rec else None
+
+    aliases = {}
+    for key, rec in owners.items():
+        if rec is None or not rec.name:
+            continue
+        if store is not None and store.resolve_alias(key) != _resolve_npc_entity(store, rec):
+            continue
+        aliases[key] = rec.name
+    return aliases
 
 
 def _refresh_ui(ui: GameUIProtocol, state: EngineState, store=None):
@@ -204,6 +245,8 @@ def _refresh_ui(ui: GameUIProtocol, state: EngineState, store=None):
         _known_npcs_for_ui(state),
         info=_entity_info_for_ui(state, store),
     )
+    if hasattr(ui, "set_npc_aliases"):
+        ui.set_npc_aliases(_npc_aliases_for_ui(state, store))
     ui.set_status(
         state.hp, state.max_hp, state.location, state._time_label(),
         state.equipped_weapon.name, state.equipped_armor.name,
@@ -231,6 +274,28 @@ def _refresh_ui(ui: GameUIProtocol, state: EngineState, store=None):
 
 
 # ── local commands ────────────────────────────────────────────────────────────
+
+def _run_local_mutation(
+    ui: GameUIProtocol, state: EngineState, session: GameSession,
+    player_input: str, cmd: str,
+):
+    """Run mechanical /use and /equip commands with immediate save and rollback."""
+    before = _state_to_dict(state, [])
+    result = handle_local_command(cmd, state, session.store)
+    if result is PLAY_AS_ACTION:
+        return PLAY_AS_ACTION
+    ui.add_player_input(player_input)
+    if _state_to_dict(state, []) != before:
+        try:
+            session.save()
+        except Exception:
+            _restore_state(state, before)
+            _refresh_ui(ui, state, session.store)
+            ui.add_system("The change could not be saved, so it was rolled back.")
+            return None
+        _refresh_ui(ui, state, session.store)
+    ui.add_system(result if isinstance(result, str) else "Nothing happens.")
+    return None
 
 
 # ── opening menu ──────────────────────────────────────────────────────────────
@@ -346,6 +411,7 @@ COMMANDS_HELP = (
     "  /use [item] · /equip [item] · /read [doc] · /save [name]\n"
     "Other:\n"
     "  /sheet · /load · /tutorial · /settings · /theme · /help · /quit\n"
+    "While thinking: read-only commands still work; /cancel stops the request.\n"
     "Names, places and items are colour-coded — pick one from the Inspect card in the\n"
     "sidebar to read what it is. Press any key to skip the typewriter; scroll to read\n"
     "back. Esc pauses / backs out of menus."
@@ -549,43 +615,104 @@ def _streaming_sink(ui: GameUIProtocol):
     return on_delta, streamed
 
 
-def _call_turn(ui: GameUIProtocol, client, system_prompt, state,
+def _read_only_commands(state, store=None):
+    saved = store.load_state() if store else None
+    snapshot, _ = state_from_dict(saved or _state_to_dict(state, []))
+    facts = tuple(store.known_facts()) if store else ()
+    identities = {}
+    if store:
+        for npc in snapshot.npcs.values():
+            for name in (npc.id, npc.name):
+                identities[name] = store.resolve_alias(name, kind="person")
+    view = SimpleNamespace(known_facts=lambda: facts,
+                           resolve_alias=lambda name, **_: identities.get(name))
+    allowed = {"inventory", "inv", "i", "hp", "health", "status", "conditions",
+               "time", "clock", "day", "season", "weather", "sky", "coin", "purse",
+               "money", "gold", "location", "where", "map", "paths", "quests", "quest",
+               "questlog", "people", "who", "npcs", "chronicle", "world", "facts",
+               "history", "rumors", "rumor", "talk", "read"}
+    def read(cmd):
+        word = cmd.strip().lower().split(maxsplit=1)[0] if cmd.strip() else "help"
+        if word in {"help", "commands", "?"}:
+            return COMMANDS_HELP + "\nWhile thinking: read-only commands or /cancel."
+        if word in {"sheet", "character", "char"}:
+            return format_character_sheet(snapshot, facts)
+        return handle_local_command(cmd, snapshot, view) if word in allowed else None
+    return read
+
+
+def _call_turn(ui, client, system_prompt, state, prompt_text, **kwargs):
+    control = CallControl()
+    store = kwargs.pop("store", None)
+    begin = getattr(ui, "begin_call", None)
+    if begin:
+        begin(control, _read_only_commands(state, store))
+    try:
+        return _call_turn_impl(ui, client, system_prompt, state, prompt_text,
+                               control=control, **kwargs)
+    finally:
+        end = getattr(ui, "end_call", None)
+        if end:
+            end(control)
+
+
+def _call_turn_impl(ui: GameUIProtocol, client, system_prompt, state,
                prompt_text, force_situation=None, attempts=2,
                context=None, allow_context_request=True, stream=True,
-               prioritize_retrieved=False):
+               prioritize_retrieved=False, deadline=None, control=None):
     """One narrative turn against the model, with retry and graceful failure — an
     API hiccup must never unwind the worker and close the game. Streams via
     _streaming_sink; if an error lands mid-stream the partial block is closed so
     the typewriter can't hang. Returns (response, streamed); response is None only
     after every attempt failed, with the player already told in-game."""
-    for attempt in range(attempts):
+    deadline = deadline if deadline is not None else time.monotonic() + config.TURN_WAIT_SECONDS
+    last_error = TimeoutError("narrator wait limit exceeded")
+    for attempt in range(min(attempts, 2)):
+        if time.monotonic() >= deadline or not getattr(ui, "running", True):
+            break
         on_delta, streamed = _streaming_sink(ui)
-        received = []
-
-        def relay(text, _sink=on_delta, _buf=received):
-            _buf.append(text)
+        def relay(text, _sink=on_delta):
+            if not getattr(ui, "running", True):
+                raise InterruptedError("game closed")
             _sink(text)
 
         try:
+            control.check()
             response = call_llm(client, system_prompt, state, prompt_text,
                                 config.MODEL_NARRATIVE, session_stats,
                                 force_situation=force_situation,
                                 on_delta=relay if stream else None,
                                 context=context,
                                 allow_context_request=allow_context_request,
-                                prioritize_retrieved=prioritize_retrieved)
+                                prioritize_retrieved=prioritize_retrieved,
+                                deadline=deadline, control=control)
+            control.check()
             return response, streamed
         except Exception as exc:
-            if streamed[0]:  # close the dangling stream block
-                ui.end_narrative_stream("".join(received) + " —")
-            if attempt + 1 < attempts:
-                ui.add_system("(the connection stutters — trying that again…)", instant=True)
-                time.sleep(10.0 if isinstance(exc, RateLimitError) else 1.2)
-                ui.start_loading()
+            last_error = exc
+            if streamed[0]:
+                discard = getattr(ui, "discard_narrative_stream", None)
+                if discard:
+                    discard()
+                else:
+                    ui.end_narrative_stream("")
+            if control.cancelled.is_set() or attempt + 1 >= min(attempts, 2) or not retryable(exc):
+                break
+            delay = retry_delay(exc)
+            if delay > 10 or time.monotonic() + delay >= deadline:
+                break  # Never retry sooner than the provider requested.
+            ui.add_system("Temporary connection trouble. Trying once more...", instant=True)
+            if control.cancelled.wait(delay):
+                break
+            ui.start_loading()
     ui.stop_loading()
-    ui.add_system("The narrator couldn't be reached — the world holds its breath. "
-                  "Check your connection or API key (/settings) and try again; "
-                  "nothing was lost.")
+    if getattr(ui, "running", True):
+        message = ("Cancelled. Nothing from this request was applied." if control.cancelled.is_set()
+                   else failure_message(last_error))
+        ui.add_system(message + " Your input is kept; edit or send it again.")
+        restore = getattr(ui, "restore_input", None)
+        if restore and force_situation not in {"opening", "aftermath", "defeat"}:
+            restore(prompt_text)
     return None, [False]
 
 
@@ -647,15 +774,18 @@ def _land_turn(ui: GameUIProtocol, state, response, streamed, debug_label: str,
     _debug_log(state.session_turn, debug_label, response.narrative)
 
 
-def _resume_session(ui: GameUIProtocol, client, state, recent_transcript):
-    """Show current authoritative state when a campaign is opened."""
-    _refresh_ui(ui, state)
+def _resume_session(ui: GameUIProtocol, client, state, recent_transcript, store=None):
+    """Show current state and the last saved turn without another model call."""
+    _refresh_ui(ui, state, store)
     ui.add_system(f"Welcome back, {state.player.name}. Day {state.day}, "
                   f"turn {state.session_turn}.", instant=True)
     ui.add_system(f"Location: {state.location} | HP: {state.hp}/{state.max_hp}", instant=True)
     inv = format_inventory_display(state)
     inv_title, _, inv_body = inv.partition("\n")
     ui.add_panel(inv_title, inv_body)
+    if recent_transcript:
+        ui.add_system("Last completed turn:", instant=True)
+        ui.add_narrative(recent_transcript[-1], instant=True)
 
 
 def _handle_defeat(ui: GameUIProtocol, client, system_prompt, state, context, session):
@@ -672,7 +802,7 @@ def _handle_defeat(ui: GameUIProtocol, client, system_prompt, state, context, se
     aftermath, streamed = _call_turn(
         ui, client, system_prompt, state,
         "[You were defeated. Narrate the aftermath.]", force_situation="defeat",
-        context=context, allow_context_request=False)
+        context=context, allow_context_request=False, store=session.store)
     ui.stop_loading()
     if aftermath is None:
         ui.add_combat_text("Beaten down and bleeding, you somehow cling to life.")
@@ -683,10 +813,19 @@ def _handle_defeat(ui: GameUIProtocol, client, system_prompt, state, context, se
         session.prepare_memory(aftermath.memory_proposals)
     except MemoryValidationError:
         if streamed[0]:
-            ui.end_narrative_stream(aftermath.narrative)
+            ui.discard_narrative_stream()
         ui.add_system("The aftermath contained invalid memory links and was discarded.")
         return "", NarratorMemoryProposals()
-    _land_turn(ui, state, aftermath, streamed, "[defeat]", counts_as_turn=False)
+    before = _state_to_dict(state, [])
+    try:
+        _land_turn(ui, state, aftermath, streamed, "[defeat]", counts_as_turn=False)
+    except ValueError:
+        _restore_state(state, before)
+        if streamed[0]:
+            ui.discard_narrative_stream()
+        _refresh_ui(ui, state)
+        ui.add_system("The aftermath's proposed changes were rejected; the combat result is kept.")
+        return "", NarratorMemoryProposals()
     trace.turn(state, "[defeat aftermath]", "defeat", aftermath, stats=session_stats)
     return aftermath.narrative, aftermath.memory_proposals
 
@@ -699,10 +838,11 @@ def _handle_combat_aftermath(ui: GameUIProtocol, client, system_prompt, state, r
     log line is already in the turn's transcript block, so the narrator can see how it
     went, including who died, who ran, and who gave up."""
     prompts = {
-        "victory": "[The fight is over — you came out on top. Narrate the aftermath and "
+        "victory": "[The fight is over. You came out on top. Narrate the aftermath and "
                    "any spoils. If anyone broke or surrendered, say where that left them.]",
         "fled": "[You broke off the fight and got clear. Narrate the aftermath and what "
-                "running cost.]",
+                "the combat log shows changed. Do not invent an additional injury "
+                "or lost possession merely because you fled.]",
         # Nobody died: they broke. The interesting part is what's left standing there,
         # and that's the player's call to make, not the narrator's.
         "routed": "[Their nerve went and the fight ended without you killing anyone. "
@@ -715,7 +855,7 @@ def _handle_combat_aftermath(ui: GameUIProtocol, client, system_prompt, state, r
     aftermath, streamed = _call_turn(ui, client, system_prompt, state, prompt,
                                      force_situation="aftermath",
                                      context=context,
-                                     allow_context_request=False)
+                                     allow_context_request=False, store=session.store)
     ui.stop_loading()
     if aftermath is None:
         return "", NarratorMemoryProposals()
@@ -725,29 +865,21 @@ def _handle_combat_aftermath(ui: GameUIProtocol, client, system_prompt, state, r
         session.prepare_memory(aftermath.memory_proposals)
     except MemoryValidationError:
         if streamed[0]:
-            ui.end_narrative_stream(aftermath.narrative)
+            ui.discard_narrative_stream()
         ui.add_system("The aftermath contained invalid memory links and was discarded.")
         return "", NarratorMemoryProposals()
-    _land_turn(ui, state, aftermath, streamed, "[aftermath]", counts_as_turn=False)
+    before = _state_to_dict(state, [])
+    try:
+        _land_turn(ui, state, aftermath, streamed, "[aftermath]", counts_as_turn=False)
+    except ValueError:
+        _restore_state(state, before)
+        if streamed[0]:
+            ui.discard_narrative_stream()
+        _refresh_ui(ui, state)
+        ui.add_system("The aftermath's proposed changes were rejected; the combat result is kept.")
+        return "", NarratorMemoryProposals()
     trace.turn(state, "[combat aftermath]", "aftermath", aftermath, stats=session_stats)
     return aftermath.narrative, aftermath.memory_proposals
-
-
-def _save_and_quit(ui: GameUIProtocol, state, recent_transcript, current_slot):
-    """Persist everything and end the session. Shared by typed `quit` and the
-    pause menu's Save & quit. Sets `ui.running = False`, which both UIs treat as the
-    signal to tear down (the worker loop ends → the app exits) — no extra keypress."""
-    save_game(state, recent_transcript, current_slot)
-    session_stats.flush()  # silent diagnostics only — no token/cost readout in-game
-    ui.add_system(f"Saved to '{current_slot}'.")
-    ui.running = False
-
-
-def _save_to_menu(ui: GameUIProtocol, state, recent_transcript, current_slot):
-    """Persist and return to the opening menu without ending the session. Shared
-    by the pause menu's Save & main menu."""
-    save_game(state, recent_transcript, current_slot)
-    session_stats.flush()
 
 
 def pause_menu(ui: GameUIProtocol, state: EngineState):
@@ -1061,9 +1193,9 @@ def game_thread(ui: GameUIProtocol):
         if state.logging_on:
             trace.start(_trace_path(slot), resume=True)
         ui.clear()
-        _resume_session(ui, client, state, recent_transcript)
-        _refresh_ui(ui, state, store)
+        _resume_session(ui, client, state, recent_transcript, store=store)
 
+    exit_action = None
     # main loop
     while ui.running:
         player_input = ui.get_input()
@@ -1077,25 +1209,15 @@ def game_thread(ui: GameUIProtocol):
         # Esc during play opens the pause menu rather than quitting.
         if player_input == PAUSE_SENTINEL:
             action = pause_menu(ui, state)
-            if action == "quit":
-                session.save()
-                session.close()
-                _save_and_quit(ui, state, [], current_slot)
+            if action in ("quit", "menu"):
+                exit_action = action
                 break
-            if action == "menu":
-                session.save()
-                session.close()
-                _save_to_menu(ui, state, [], current_slot)
-                trace.stop()  # a new game/load will reopen from its own logging_on flag
-                return "menu"  # back to the opening menu, session intact
             if isinstance(action, tuple) and action[0] == "load":
                 _switch_slot(action[1])
             continue
 
         if player_input.lower() in ("quit", "exit", "/quit", "/exit"):
-            session.save()
-            session.close()
-            _save_and_quit(ui, state, [], current_slot)
+            exit_action = "quit"
             break
 
         # If set, pins the beat for this turn instead of guessing it from the words.
@@ -1116,16 +1238,13 @@ def game_thread(ui: GameUIProtocol):
                 ui.add_system(f"Save state written: '{slot}'. "
                               f"(Autosave continues on '{current_slot}'.)")
                 continue
-            # /use of a *narrative* item plays as a real turn (the LLM narrates it),
-            # so it falls through to the turn handler below instead of continuing.
-            elif first == ["use"]:
-                result = handle_local_command(cmd, state, session.store)
-                if result is PLAY_AS_ACTION:
+            # Mechanical /use and /equip persist immediately; narrative /use
+            # falls through to the turn handler so the model narrates it.
+            elif first in (["use"], ["equip"]):
+                if _run_local_mutation(ui, state, session, player_input, cmd) is PLAY_AS_ACTION:
                     player_input = cmd  # e.g. "use the torch" -> played as an action
                     forced_beat = "item"  # use the item-specific prose guidance
                 else:
-                    ui.add_player_input(player_input)
-                    ui.add_system(result if isinstance(result, str) else "Nothing happens.")
                     continue
             else:
                 ui.add_player_input(player_input)
@@ -1180,6 +1299,8 @@ def game_thread(ui: GameUIProtocol):
                     show_tutorial(ui)
                 elif low in ("help", "commands", "?", ""):
                     ui.add_panel("Commands", COMMANDS_HELP)
+                elif low == "cancel":
+                    ui.add_system("There is no model request to cancel right now.")
                 else:
                     result = handle_local_command(cmd, state, session.store)
                     if isinstance(result, str):
@@ -1194,6 +1315,7 @@ def game_thread(ui: GameUIProtocol):
 
         ui.add_player_input(player_input)
         turn_state_before = _state_to_dict(state, [])
+        ui.begin_turn()
 
         ui.start_loading()
 
@@ -1203,22 +1325,27 @@ def game_thread(ui: GameUIProtocol):
         # response mode arrives first: narration can stream immediately after a
         # `narrate` mode, while a private memory request never reaches the UI.
         context = session.context(player_input=player_input)
+        deadline = time.monotonic() + config.TURN_WAIT_SECONDS
         response, streamed = _call_turn(ui, client, system_prompt, state,
                                         player_input,
                                         force_situation=situation,
-                                        context=context, stream=True)
+                                        context=context, stream=True, deadline=deadline, store=store)
         if response is None:
+            ui.end_turn(False)
             continue  # already reported; the player can just try again
         if response.mode == "request_memory":
             retrieved = session.retrieve(response.context_request)
-            context = session.context(retrieved=retrieved)
+            context = session.context(player_input=player_input, retrieved=retrieved)
             response, streamed = _call_turn(
                 ui, client, system_prompt, state, player_input,
                 force_situation=situation, context=context,
                 allow_context_request=False, stream=True,
                 prioritize_retrieved=True,
+                deadline=deadline,
+                store=store,
             )
             if response is None or response.mode != "narrate":
+                ui.end_turn(False)
                 ui.stop_loading()
                 ui.add_system("The narrator could not finish after retrieving memory.")
                 continue
@@ -1227,14 +1354,26 @@ def game_thread(ui: GameUIProtocol):
             session.prepare_memory(response.memory_proposals)
         except MemoryValidationError as exc:
             if streamed[0]:
-                ui.end_narrative_stream(response.narrative)
+                ui.discard_narrative_stream()
             _restore_state(state, turn_state_before)
             ui.stop_loading()
             ui.add_system(f"The narrator returned invalid memory links: {exc}")
+            ui.restore_input(player_input)
+            ui.end_turn(False)
             continue
 
         ui.stop_loading()  # no-op if a delta already cleared it
-        _land_turn(ui, state, response, streamed, player_input)
+        try:
+            _land_turn(ui, state, response, streamed, player_input)
+        except ValueError:
+            _restore_state(state, turn_state_before)
+            if streamed[0]:
+                ui.discard_narrative_stream()
+            _refresh_ui(ui, state, store)
+            ui.add_system("The proposed changes did not fit the saved state. Nothing was applied.")
+            ui.restore_input(player_input)
+            ui.end_turn(False)
+            continue
         trace.turn(state, player_input, situation, response,
                    stats=session_stats)  # no-op unless a logged save is open
 
@@ -1262,6 +1401,17 @@ def game_thread(ui: GameUIProtocol):
                 )
             _refresh_ui(ui, state)  # HP/gear may have changed in the fight
 
+        if not ui.running or getattr(ui, "turn_cancelled", False) is True:
+            # Closing during combat must not save its unfinished live mutations.
+            _restore_state(state, turn_state_before)
+            ui.end_turn(False)
+            if not ui.running:
+                break
+            _refresh_ui(ui, state, store)
+            ui.restore_input(player_input)
+            ui.add_system("The unfinished turn was cancelled. Saved progress is unchanged.")
+            continue
+
         try:
             memory_proposals = _combine_memory_proposals(
                 response.memory_proposals, aftermath_proposals
@@ -1277,23 +1427,38 @@ def game_thread(ui: GameUIProtocol):
             )
         except Exception:
             _restore_state(state, turn_state_before)
-            _refresh_ui(ui, state)
+            ui.end_turn(False)
+            _refresh_ui(ui, state, store)
             ui.add_system("The turn could not be saved, so its state was rolled back.")
+            ui.restore_input(player_input)
         else:
+            ui.end_turn(True)
             _refresh_ui(ui, state, store)
 
-    # Session over. The quit-word path committed already; this covers the app
-    # being closed directly — the final turn is in the autosave, so it happened.
-    session.save()
-    session.close()
-    trace.stop()
+    # Single shutdown path for /quit, pause-menu exits, and normal window close.
+    try:
+        session.save()
+    finally:
+        try:
+            session.close()
+        finally:
+            try:
+                session_stats.flush()
+            except OSError:
+                pass
+            trace.stop()
+    if exit_action == "quit":
+        ui.add_system(f"Saved to '{current_slot}'.")
+        ui.running = False
+    elif exit_action == "menu":
+        return "menu"
 
 
 # ── new game ──────────────────────────────────────────────────────────────────
 
 def new_game(ui: GameUIProtocol, client, system_prompt) -> tuple:
     global session_stats
-    session_stats = SessionStats()
+    session_stats = SessionStats(durable=True)
     _debug_log_clear()
 
     ui.add_system("Welcome. (New here? Type /tutorial any time for a quick tour.)\n")
