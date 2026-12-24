@@ -18,7 +18,7 @@ from game.api_errors import error_details, retryable, retry_delay
 from game.engine import EngineState, PlayerCharacter
 from game.game_logic import _named_npc_ids, _stream_completion, call_llm
 from game.memory import CampaignStore, MemoryValidationError, _parse_worker
-from game.schema import EntityProposal, FactProposal, LLMResponse, NarratorMemoryProposals, NPCUpdate, StateChanges
+from game.schema import AliasProposal, EntityProposal, FactProposal, LLMResponse, NarratorMemoryProposals, NPCUpdate, StateChanges
 from game.session import GameSession
 from game.stats import SessionStats
 from game.uikit import CallControl, TurnCancelled
@@ -111,13 +111,58 @@ class ContinuityTests(unittest.TestCase):
         self.commit()
         self.assertEqual(self.status(fact), "active")
 
-    def test_nickname_cannot_claim_another_world_entity(self):
-        self.commit(memory=NarratorMemoryProposals(new_entities=[
-            EntityProposal(temporary_id="new:item", kind="item", name="Patch")]))
+    def test_nickname_shared_with_an_item_keeps_the_turn_and_both_records(self):
+        nickname = StateChanges(npcs=[NPCUpdate(id="repairer", name="Sal Neri", aliases=["Patch"])])
+        for known_first in (False, True):
+            with self.subTest(person_known_first=known_first):
+                self.setUp()
+                if known_first:
+                    self.commit(StateChanges(npcs=[NPCUpdate(id="repairer", name="Sal Neri")]))
+                self.commit(StateChanges(inventory={"trinkets_add": [{"name": "Patch"}]}))
+                item = self.store.resolve_alias("Patch", kind="item")
+                self.commit(nickname)
+                self.commit()
+                person = self.store.resolve_alias("Sal Neri", kind="person")
+                self.assertIsNotNone(person)
+                self.assertEqual(self.store.resolve_alias("Patch"), item)
+                self.assertIn(person, [e.id for e in self.store.local_world(self.state.location).present])
+                reloaded, _ = logs.state_from_dict(self.store.load_state())
+                self.assertEqual(_named_npc_ids("Ask Patch", reloaded.npcs), ["repairer"])
+
+    def test_item_named_like_an_existing_nickname_gets_its_own_record(self):
+        for recorded_by in ("engine", "narrator"):
+            with self.subTest(recorded_by=recorded_by):
+                self.setUp()
+                self.commit(StateChanges(npcs=[NPCUpdate(id="repairer", name="Sal Neri", aliases=["Patch"])]))
+                if recorded_by == "engine":
+                    self.commit(StateChanges(inventory={"trinkets_add": [{"name": "Patch"}]}))
+                else:
+                    self.commit(memory=NarratorMemoryProposals(new_entities=[
+                        EntityProposal(temporary_id="new:item", kind="item", name="Patch")]))
+                self.commit()
+                item = self.store.resolve_alias("Patch", kind="item")
+                person = self.store.resolve_alias("Patch", kind="person")
+                self.assertIsNotNone(item)
+                self.assertEqual(person, self.store.resolve_alias("Sal Neri"))
+                self.assertEqual(self.store.resolve_mentions("Look at Patch"), [])
+
+    def test_nickname_proposed_to_memory_does_not_cost_the_turn(self):
+        self.commit(StateChanges(npcs=[NPCUpdate(id="repairer", name="Sal Neri")]),
+                    NarratorMemoryProposals(new_entities=[
+                        EntityProposal(temporary_id="new:item", kind="item", name="Patch")]))
+        person = self.store.resolve_alias("Sal Neri", kind="person")
+        item = self.store.resolve_alias("Patch")
+        self.commit(memory=NarratorMemoryProposals(aliases=[
+            AliasProposal(entity_ref=person, aliases=["Patch", "Old Sal"])]))
+        self.assertEqual(self.store.resolve_alias("Patch"), item)
+        self.assertEqual(self.store.resolve_alias("Old Sal"), person)
+
+    def test_nickname_still_cannot_claim_another_person(self):
+        self.commit(StateChanges(npcs=[NPCUpdate(id="repairer", name="Sal Neri")]),
+                    NarratorMemoryProposals(new_entities=[
+                        EntityProposal(temporary_id="new:other", kind="person", name="Patch")]))
         with self.assertRaises(MemoryValidationError):
-            self.commit(StateChanges(npcs=[NPCUpdate(id="repairer", name="Sal Neri", aliases=["Patch"])]))
-        self.assertIsNone(self.store.resolve_alias("Sal Neri", kind="person"))
-        self.assertEqual(len(self.store.turns_by_id([1, 2])), 1)
+            self.commit(StateChanges(npcs=[NPCUpdate(id="repairer", aliases=["Patch"])]))
 
     def test_nickname_commits_with_npc_and_recalls_after_reload(self):
         self.commit(StateChanges(npcs=[NPCUpdate(id="repairer", name="Sal Neri", aliases=["Patch"])]))

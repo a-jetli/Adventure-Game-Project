@@ -1158,6 +1158,7 @@ class CampaignStore:
             ).fetchall()
 
         entity_kind = {row["id"]: row["kind"] for row in entity_rows}
+        entity_name = {row["id"]: normalize_alias(row["name"]) for row in entity_rows}
         aliases: dict[str, set[str]] = {}
         for row in entity_rows:
             aliases.setdefault(normalize_alias(row["name"]), set()).add(row["id"])
@@ -1195,6 +1196,12 @@ class CampaignStore:
                 entity_id
                 for alias in normalized
                 for entity_id in aliases.get(alias, set())
+            }
+            # Another kind's nickname is not this thing's identity.
+            candidates = {
+                entity_id for entity_id in candidates
+                if entity_kind.get(entity_id) == proposal.kind
+                or entity_name.get(entity_id) in normalized
             }
             if len(candidates) > 1:
                 raise MemoryValidationError(
@@ -1236,8 +1243,11 @@ class CampaignStore:
                 key = normalize_alias(display)
                 if not key:
                     raise MemoryValidationError("an alias cannot be blank")
-                if aliases.get(key, set()) - {entity_id}:
+                owners = aliases.get(key, set()) - {entity_id}
+                if any(entity_kind.get(owner) == entity_kind[entity_id] for owner in owners):
                     raise MemoryValidationError(f"alias already belongs to another entity: {display}")
+                if owners:
+                    continue
                 aliases.setdefault(key, set()).add(entity_id)
                 prepared_aliases[(entity_id, key)] = display
         for proposal, stable_id, display_aliases in pending_entities:
@@ -1509,9 +1519,10 @@ class CampaignStore:
             if subject is None and npc.get("aliases"):
                 raise MemoryValidationError("NPC nickname has an ambiguous world identity")
             for alias in npc.get("aliases", []):
-                if db.execute("SELECT 1 FROM entity_aliases WHERE normalized_alias=? AND entity_id!=?",
+                if db.execute("""SELECT 1 FROM entity_aliases a JOIN entities e ON e.id=a.entity_id
+                                 WHERE a.normalized_alias=? AND a.entity_id!=? AND e.kind='person'""",
                               (normalize_alias(alias), subject)).fetchone():
-                    raise MemoryValidationError("NPC nickname already identifies another entity")
+                    raise MemoryValidationError("NPC nickname already identifies another person")
 
         def end_presence(subject: str, keep: str | None = None) -> None:
             db.execute(
@@ -3216,9 +3227,21 @@ class CampaignStore:
                     if display and key not in normalized:
                         aliases.append((display, key))
                         normalized.add(key)
+                # A nickname can match something of another kind. That thing keeps the
+                # name here, and the engine still holds the nickname.
+                taken = {row[0] for row in db.execute(
+                    f"""SELECT a.normalized_alias FROM entity_aliases a
+                        JOIN entities e ON e.id = a.entity_id
+                        WHERE e.retired_turn_id IS NULL
+                          AND a.normalized_alias IN ({",".join("?" for _ in normalized)})
+                        GROUP BY a.normalized_alias HAVING SUM(e.kind = ?) = 0""",
+                    [*normalized, kind],
+                )} - {normalize_alias(name)}
+                normalized -= taken
+                aliases = [(display, key) for display, key in aliases if key not in taken]
                 marks = ",".join("?" for _ in normalized)
                 candidates = db.execute(
-                    f"""SELECT DISTINCT e.id, e.kind
+                    f"""SELECT DISTINCT e.id, e.kind, e.name
                         FROM entities e LEFT JOIN entity_aliases a
                           ON a.entity_id = e.id
                         WHERE e.retired_turn_id IS NULL AND (
@@ -3230,7 +3253,9 @@ class CampaignStore:
                 matching = {row["id"] for row in candidates if row["kind"] == kind}
                 if len(matching) == 1:
                     entity_id = next(iter(matching))
-                elif not candidates:
+                elif not matching and all(
+                        normalize_alias(row["name"]) not in normalized for row in candidates):
+                    # Another kind may hold this name, but only as a nickname.
                     entity_id = new_stable_id(kind)
                     db.execute(
                         """INSERT INTO entities (
