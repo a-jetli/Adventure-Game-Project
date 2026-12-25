@@ -370,6 +370,11 @@ class PeopleAndEncountersTests(GameTest):
 
 
 class QuestsRumorsConditionsAndProgressionTests(GameTest):
+    def test_a_story_that_opens_before_dawn_starts_on_day_one(self):
+        player = run_game([reply("Later.", set_time_of_day="02:00")], opening={"set_time_of_day": "03:15"})
+        opened = next(event for event in player.events if event["t"] == "world")
+        self.assertEqual((opened["day"], opened["hour"], player.world["day"]), (1, 3.25, 2))
+
     def test_quests_deduplicate_track_stages_and_announce_opening_and_closing_only(self):
         player = run_game([
             reply("1", quest_added={"id": "q1", "title": "Find the Ferryman", "description": "Ask at the pier."}),

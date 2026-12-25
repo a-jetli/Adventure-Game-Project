@@ -4,7 +4,14 @@ A single-player text RPG. A language model tells the story, and you play the mai
 
 The model writes the scenes. Python owns the rules: health, money, time, places, people, quests, gear and fights. The model cannot give you something the rules refuse.
 
-![The story in the middle, with panels for the world, your character, quests, rumors and your bag](screenshots/story.png)
+![A harbor town at dusk, with the story in the middle and panels for the world, your character, quests, rumors and bag](screenshots/harbor.webp)
+
+| | |
+|---|---|
+| ![A rainy cyberpunk megacity in the Neon theme](screenshots/megacity.webp) | ![A desert trading post in the Parchment theme](screenshots/desert.webp) |
+| ![A talking forest in the Matcha theme](screenshots/forest.webp) | ![A snowbound library in 1926 in the Wisteria theme](screenshots/library.webp) |
+
+Staged scenes in five of the twelve color themes.
 
 ## Run it
 
@@ -27,7 +34,7 @@ Type anything a person could try. Click a colored name to see what you know abou
 
 In a fight, click an enemy to strike, press the number on a choice, or type what you want to try. You can brace, run, or give up. Someone who likes you may fight beside you. A brawl kills nobody. Wounds and lost health mend as the days pass.
 
-![A fight docked under the story, with each enemy's health and what it is about to do](screenshots/fight.png)
+![A fight on a derelict seed ship, docked under the story, with each enemy's health and what it is about to do](screenshots/fight.webp)
 
 Every turn saves itself, including each round of a fight, so closing the window never costs more than the reply being written.
 

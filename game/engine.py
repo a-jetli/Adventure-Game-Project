@@ -419,6 +419,9 @@ class EngineState:
             self.day += changes.advance_days
             self.time_of_day = self.time_of_day if target is None else target
             return
+        if target is not None and not self.session_turn:
+            self.time_of_day = target
+            return
         passed = ACTION_HOURS[changes.action_type] if changes.set_time_of_day is None else (
             0 if target is None else (target - self.time_of_day) % 24)
         self.day += int((self.time_of_day + passed) // 24)
