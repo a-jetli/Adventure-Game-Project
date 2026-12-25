@@ -10,6 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from game import config, logs
+from game import memory as campaign_memory
 from game.game_logic import load_system_prompt
 from game.memory import (CampaignStore, CompactionProposal, StoryEventDraft,
                          StoryMemoryOutput, WorkerSourceLink)
@@ -51,6 +52,7 @@ def run_case(directory: Path, case: str, action: str) -> dict:
                 )]))
             for turn in range(2, 32):
                 store.append_turn(turn, "wait", "You wait by the road.", {})
+            campaign_memory.turns_to_archive = lambda history: 15 if len(history) > 30 else 0
             store.queue_compaction_job()
             candidate = store.claim_compaction_job()
             store.apply_job_compaction(CompactionProposal(candidate, StoryMemoryOutput(

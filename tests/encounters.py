@@ -300,8 +300,8 @@ class EncounterHistoryTests(unittest.TestCase):
         ))
         t5 = self._commit(StateChanges(
             inventory=InventoryUpdate(
-                weapons_add=[WeaponItem(name="Iron dagger", damage_range=8)],
-                armor_add=[ArmorItem(name="Leather coat", armor_value=3)],
+                weapons_add=[WeaponItem(name="Iron dagger", grade="basic")],
+                armor_add=[ArmorItem(name="Leather coat", grade="light")],
                 consumables_add=[ConsumableItem(name="Salve", effect="heal_10")],
             ),
         ))
@@ -354,8 +354,8 @@ class EncounterHistoryTests(unittest.TestCase):
         t3 = self._commit(StateChanges(
             combat_triggered=True,
             encounters=[
-                EnemyDescriptor(enemy_type="hound", name="Mire Hound", difficulty="easy", count=1, hp=10, armor=0, damage_range=3),
-                EnemyDescriptor(enemy_type="bandit", name="Nameless Bandit", difficulty="easy", count=2, hp=8, armor=0, damage_range=2),
+                EnemyDescriptor(enemy_type="hound", name="Mire Hound", difficulty="easy", count=1),
+                EnemyDescriptor(enemy_type="bandit", name="Nameless Bandit", difficulty="easy", count=2),
             ],
         ))
 

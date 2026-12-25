@@ -12,7 +12,7 @@ from game.engine import EngineState, PlayerCharacter
 from game.game_logic import load_system_prompt
 from game.identity import new_stable_id
 from game.memory import CampaignStore, _utc_now
-from game.schema import EntityProposal, FactProposal, NarratorMemoryProposals, NPCUpdate, StateChanges
+from game.schema import EntityProposal, FactProposal, FactRule, NarratorMemoryProposals, RuleEffect, NPCUpdate, StateChanges
 from game.session import CampaignContext, GameSession
 from game.stats import SessionStats
 
@@ -103,7 +103,9 @@ def run(destination):
     source = session.record_turn("[review fixture]",fixture,{},before,memory_proposals=NarratorMemoryProposals(
         new_entities=[EntityProposal(temporary_id="new:book",kind="item",name="Green notebook")],
         facts=[FactProposal(subject_ref=seller,text="Sal is holding the Green notebook for Rowan.",
-            due_day=1,due_time="09:00",expires_at_deadline=True,end_on_acquisition_ref="new:book")]))
+            due_day=1,due_time="09:00",consequences=[
+                FactRule(when="deadline",then=[RuleEffect(kind="end_fact",ref="self")]),
+                FactRule(when="acquired",ref="new:book",then=[RuleEffect(kind="end_fact",ref="self")])])]))
     event = new_stable_id("event")
     with store._connect() as db:
         db.execute("INSERT INTO events (id,title,summary,first_turn_id,last_turn_id,created_at) VALUES (?,?,?,?,?,?)",

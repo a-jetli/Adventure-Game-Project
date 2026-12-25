@@ -122,7 +122,7 @@ the situation or expose another approach; do not defer every outcome to the next
 If this starts a real fight, set combat_triggered and author encounters. The engine
 handles rounds, damage, fleeing, and surrender; do not narrate a victory before that
 result. Use one encounter entry per kind of enemy, distinct names for distinct groups,
-and difficulty appropriate to their actual threat. A mixed group can make choices
+and difficulty appropriate to their actual threat; the engine sets every number. A mixed group can make choices
 interesting when the scene supports it. Six bodies total is the engine ceiling.
 Defeat is a setback, not the player's death.
 

@@ -28,6 +28,9 @@ class MemoryJobTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.store = CampaignStore(Path(directory.name) / "campaign.sqlite3")
+        small = patch("game.memory.turns_to_archive", lambda history: 15 if len(history) > 30 else 0)
+        small.start()
+        self.addCleanup(small.stop)
 
     def test_killed_worker_job_requeues_without_hiding_or_deleting_sources(self):
         for number in range(1,32):

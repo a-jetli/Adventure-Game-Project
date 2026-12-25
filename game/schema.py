@@ -1,24 +1,20 @@
 import re
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from game.identity import stable_id_kind, normalize_alias
 
 
-# Broad safety bounds, not combat balance. Revisit with the combat overhaul.
-MAX_COMBAT_STAT = 10_000
-
-
 class WeaponItem(BaseModel):
     name: str
-    damage_range: int = Field(ge=1, le=MAX_COMBAT_STAT)
+    grade: Literal["improvised", "basic", "fine", "superior"]
     description: str = ""
 
 
 class ArmorItem(BaseModel):
     name: str
-    armor_value: int = Field(ge=0, le=MAX_COMBAT_STAT)
+    grade: Literal["none", "light", "medium", "heavy"]
     description: str = ""
 
 
@@ -109,17 +105,22 @@ class NPCUpdate(BaseModel):
 class EnemyDescriptor(BaseModel):
     """One GROUP of identical enemies. A fight can mix several groups, which is what
     makes target choice a real decision: pair a fragile heavy hitter with a durable
-    slow one. difficulty is not decoration: it drives flee odds, how often this enemy
-    winds up for a heavy blow, and how readily it breaks and runs."""
+    slow one. difficulty and traits are the whole stat block: the combat engine derives
+    every number from them."""
     enemy_type: str
     difficulty: Literal["trivial", "easy", "medium", "hard", "deadly"]
     count: int = Field(ge=1)  # The combat engine already caps the spawned total.
-    hp: int = Field(ge=1, le=MAX_COMBAT_STAT)
-    armor: int = Field(ge=0, le=MAX_COMBAT_STAT)
-    damage_range: int = Field(ge=1, le=MAX_COMBAT_STAT)
+    traits: list[Literal["armored", "quick", "brutal", "tough", "skittish", "fearless"]] = \
+        Field(default_factory=list)
     # What the player reads on the panel. Give each group a distinct one in a mixed
     # fight ("bandit archer" vs "bandit brute"); falls back to enemy_type.
     name: str | None = None
+
+    @field_validator("traits")
+    @classmethod
+    def first_two_traits(cls, traits):
+        # A third trait is a model slip, not a reason to lose the whole turn.
+        return list(dict.fromkeys(traits))[:2]
 
 
 class AdvancementItem(BaseModel):
@@ -158,7 +159,8 @@ class ActionAdjudication(BaseModel):
     #   weaken - they fight worse (frightened, hobbled, dazzled)
     #   submit - they give up the fight. Only lands on someone already losing; the
     #            engine downgrades it otherwise, so use it freely when it fits.
-    effect_kind: Literal["none", "dot", "stun", "weaken", "submit"] = "none"
+    #   yield  - the player gives up the fight. The engine ends it as a loss.
+    effect_kind: Literal["none", "dot", "stun", "weaken", "submit", "yield"] = "none"
     # The world's own word for that effect ("burning", "static-locked", "hamstrung").
     # One or two words. The engine runs the mechanic; this is what the player reads.
     effect_label: str = ""
@@ -223,6 +225,7 @@ class StateChanges(BaseModel):
     location_type: str | None = None  # archetype tag, set when location_is_new
     location_summary: str | None = None  # short gist of the place; tooltip + log header
     from_direction: str | None = None  # how the player travelled here from the last place
+    region: str | None = Field(default=None, description="Name of the wider area around `location`, such as a district, valley or deck whose people share customs. Set it in the opening and whenever the player enters a different one. Never a single building or room.")
     inventory: InventoryUpdate = Field(default_factory=InventoryUpdate)
     purchases: list[PurchaseProposal] = Field(default_factory=list, max_length=8)
     npcs: list[NPCUpdate] = Field(default_factory=list)
@@ -230,6 +233,7 @@ class StateChanges(BaseModel):
     # One entry per distinct KIND of enemy in the fight. Several entries = a mixed
     # group. Leave empty when combat_triggered is false.
     encounters: list[EnemyDescriptor] = Field(default_factory=list)
+    combat_stakes: Literal["lethal", "beating"] = "lethal"
     action_type: Literal["none", "short", "medium", "long"] = "none"
     # Set ONLY when the action explicitly waits/rests/sleeps until a label or HH:MM
     # (e.g. "I wait until morning", "we make camp for the night"). Jumps the clock forward
@@ -339,9 +343,37 @@ class AliasProposal(BaseModel):
         return value
 
 
+def _compact(schema: dict) -> None:
+    """Drop keys strict mode does not need: this schema is paid for on every call."""
+    schema.pop("title", None)
+    schema.pop("description", None)
+    for field in schema.get("properties", {}).values():
+        field.pop("title", None)
+        field.pop("default", None)
+
+
+class RuleEffect(BaseModel):
+    model_config = ConfigDict(json_schema_extra=_compact)
+    kind: str = Field(json_schema_extra={"enum": ["end_fact", "reveal_fact", "establish_fact", "lapse_thread", "end_relation"]})
+    ref: str = ""
+    text: str = ""
+    object_ref: str = ""
+
+
+class FactRule(BaseModel):
+    # Kinds are plain strings so game.consequences drops a bad rule instead of the turn.
+    model_config = ConfigDict(json_schema_extra=_compact)
+    when: str = Field(json_schema_extra={"enum": ["deadline", "acquired", "fact_ended", "thread_closed", "player_at"]})
+    ref: str = ""
+    day: int = 0
+    time: str = ""
+    then: list[RuleEffect] = Field(max_length=3)
+
+
 class FactProposal(BaseModel):
     """Create a fact or change the lifecycle of an existing fact."""
 
+    model_config = ConfigDict(json_schema_extra=_compact)
     action: Literal["establish", "reveal", "dispute", "confirm", "end"] = "establish"
     fact_ref: Annotated[str, Field(max_length=80)] | None = None
     subject_ref: Annotated[str, Field(max_length=80)] | None = None
@@ -349,8 +381,7 @@ class FactProposal(BaseModel):
     visibility: Literal["known", "hinted", "hidden"] = "known"
     due_day: int | None = Field(default=None, ge=1)
     due_time: Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")] | None = None
-    expires_at_deadline: bool = False
-    end_on_acquisition_ref: str | None = None
+    consequences: list[FactRule] = Field(default_factory=list, max_length=2)
 
     @field_validator("subject_ref")
     @classmethod
@@ -370,12 +401,8 @@ class FactProposal(BaseModel):
     def action_has_the_right_fields(self):
         if (self.due_day is None) != (self.due_time is None):
             raise ValueError("a deadline needs both day and HH:MM")
-        if self.expires_at_deadline and self.due_day is None:
-            raise ValueError("expiration requires a deadline")
-        if self.end_on_acquisition_ref is not None and not _is_entity_reference(self.end_on_acquisition_ref):
-            raise ValueError("acquisition requires an entity reference")
-        if self.action != "establish" and (self.due_day is not None or self.expires_at_deadline or self.end_on_acquisition_ref is not None):
-            raise ValueError("lifecycle rules belong to a newly established fact")
+        if self.action != "establish" and self.due_day is not None:
+            raise ValueError("a deadline belongs to a newly established fact")
         if self.action == "establish":
             if self.fact_ref is not None:
                 raise ValueError("a new fact cannot already have a stable fact ID")
@@ -504,6 +531,7 @@ class MemoryRequest(BaseModel):
 class LLMResponse(BaseModel):
     mode: Literal["narrate", "request_memory"]
     narrative: str = ""
+    recap: str = Field(default="", description="One plain past-tense sentence for the player's journal, under 25 words. Only what the player saw or did this turn; never anything hidden from them. Empty for request_memory.")
     state_changes: StateChanges = Field(default_factory=StateChanges)
     memory_proposals: NarratorMemoryProposals = Field(
         default_factory=NarratorMemoryProposals

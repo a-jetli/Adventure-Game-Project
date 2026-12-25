@@ -15,6 +15,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, create_model
 
+from game import consequences
 from game.config import reasoning_kwargs
 from game.identity import new_stable_id, normalize_alias
 from game.memory import (
@@ -487,6 +488,8 @@ def _write_developments(db: sqlite3.Connection, candidate: WorldReviewCandidate,
                VALUES (?, 'establish', ?, 'hidden', 'active', ?)""",
             (fact_id, basis.source_turn_id, now),
         )
+        if item.kind == "plan":
+            consequences.add_plan_rules(db, fact_id, basis.situation_id, basis.source_turn_id)
         written.append({
             "fact_id": fact_id, "kind": item.kind, "subject_id": basis.subject_id,
             "situation_id": basis.situation_id,

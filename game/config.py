@@ -106,6 +106,11 @@ def make_client(api_key: str | None = None, base_url: str | None = None) -> Open
     return OpenAI(**kwargs)
 
 
+def supports_cache_marks() -> bool:
+    """Only OpenAI's own endpoint is known to accept prompt cache marks."""
+    return not BASE_URL
+
+
 # Provider presets for first-run setup. Each fills in the OpenAI-compatible
 # endpoint and sensible default model names; the key is asked separately.
 PROVIDER_PRESETS = {

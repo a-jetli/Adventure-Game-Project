@@ -1,8 +1,7 @@
 """Token-budgeted assembly of one narrator prompt.
 
-Every narrator call gets its packet from here, so no section can silently overflow
-the input ceiling and no caller invents its own prompt layout. The section order and
-the starting allowances come from docs/architecture-overview.md:
+Every narrator call gets its packet from here, so no caller invents its own prompt
+layout. The section order comes from docs/architecture-overview.md:
 
     1. stable system rules and response schema
     2. slowly changing campaign and arc index
@@ -20,9 +19,9 @@ import math
 from dataclasses import dataclass
 
 
-# The application ceiling, not the provider's. GPT-6 Luna accepts far more; filling
-# its window would cost more, answer slower, and bury the relevant lines.
-INPUT_CEILING = 64_000
+# One guard for the whole prompt. OpenAI doubles the price above 272,000 tokens, and the
+# estimator below errs high, so this stays well under it.
+INPUT_CEILING = 250_000
 SAFETY_HEADROOM = 3_200
 
 # Pacing reminders, not storage limits or automatic quests.
@@ -77,22 +76,16 @@ def format_story_pacing(activity, current_turn: int) -> str:
     )
     return "\n".join(lines)
 
-# Starting allowances. These are a policy, not a promise that a section must be
-# filled; unused space stays unused.
-SYSTEM_BUDGET = 16_000  # Includes response schema, lifecycle rules, and preferences.
-INDEX_BUDGET = 7_000
-TRANSCRIPT_BUDGET = 22_000
-STATE_BUDGET = 8_000
-MEMORY_BUDGET = 9_000
-INPUT_BUDGET = 2_800
+# The only section limit: a pasted wall of text must not push the story out.
+INPUT_BUDGET = 20_000
 
 # Which sections give ground first when the assembled packet still exceeds the
 # ceiling. Engine state and the player's own words are never dropped as blocks. A
 # single oversized pinned block may still be shortened to keep the hard ceiling.
-RECLAIM_ORDER = ("memory", "index", "transcript", "state")
+RECLAIM_ORDER = ("transcript", "index", "memory", "state")
 # A requested-memory pass has already paid for a second LLM call. Drop the index and
 # oldest transcript material before shortening the records the LLM explicitly asked for.
-REQUEST_RECLAIM_ORDER = ("index", "transcript", "state", "memory")
+REQUEST_RECLAIM_ORDER = ("transcript", "index", "state", "memory")
 
 # Conservative on purpose: ordinary English runs nearer four characters per token,
 # so this over-counts rather than under-counts. A tokenizer dependency is a separate
@@ -170,7 +163,7 @@ class SectionSpec:
 
     name: str
     title: str = ""
-    budget: int = 0
+    budget: int = INPUT_CEILING
     blocks: tuple[str, ...] = ()
     # "tail" drops the last droppable block first (trailing detail); "head" drops the
     # first one first (the oldest transcript turn).
@@ -190,6 +183,7 @@ class PacketSection:
     budget: int
     dropped: int = 0
     truncated: bool = False
+    blocks: tuple[str, ...] = ()   # the text above, still in separate pieces
 
     def render(self) -> str:
         if not self.text:
@@ -207,6 +201,25 @@ class ContextPacket:
 
     def user_message(self) -> str:
         return "\n\n".join(part for part in (s.render() for s in self.sections) if part)
+
+    def messages(self, mark_cache: bool = False) -> list[dict]:
+        """The same prompt with one message per past turn.
+
+        OpenAI reuses a prompt only up to the end of a marked message. Past turns
+        never change, so the mark goes on the newest one and everything that changes
+        each turn follows it.
+        """
+        history = [s for s in self.sections if s.name in ("index", "transcript")]
+        turns = [part for s in history
+                 for part in ([s.title, *s.blocks] if s.blocks else [s.render()]) if part]
+        rest = "\n\n".join(part for part in (
+            s.render() for s in self.sections if s not in history) if part)
+        messages = [{"role": "system", "content": self.system.text},
+                    *({"role": "user", "content": part} for part in turns)]
+        if mark_cache and turns:
+            messages[-1]["content"] = [{"type": "text", "text": turns[-1],
+                                        "prompt_cache_breakpoint": {"mode": "explicit"}}]
+        return [*messages, {"role": "user", "content": rest}]
 
     def section(self, name: str) -> PacketSection | None:
         return next((s for s in self.sections if s.name == name), None)
@@ -250,7 +263,7 @@ def _assemble(spec: SectionSpec, budget: int) -> PacketSection:
         tokens = cost(text)
         if tokens <= budget:
             return PacketSection(spec.name, spec.title, text, tokens, budget,
-                                 dropped)
+                                 dropped, blocks=tuple(block for _, block in kept))
         order = list(reversed(kept)) if spec.drop == "tail" else list(kept)
         victim = next((item for item in order if item[0] not in spec.pinned), None)
         if victim is None:
@@ -281,10 +294,10 @@ def build_context_packet(system_prompt: str, specs: list[SectionSpec],
                          ceiling: int = INPUT_CEILING,
                          system_overhead: str = "",
                          reclaim_order: tuple[str, ...] = RECLAIM_ORDER) -> ContextPacket:
-    """Fit every section to its allowance, then to the shared input ceiling."""
+    """Fit the player's input to its limit, then everything to the shared ceiling."""
     system_tokens = estimate_tokens(system_prompt) + estimate_tokens(system_overhead)
     system = PacketSection(
-        "system", "", system_prompt, system_tokens, SYSTEM_BUDGET
+        "system", "", system_prompt, system_tokens, ceiling
     )
     budgets = {spec.name: spec.budget for spec in specs}
     sections = [_assemble(spec, budgets[spec.name]) for spec in specs]
@@ -351,7 +364,7 @@ def format_local_world(world) -> list[str]:
             "RECORDED FACTS (respect active facts; disputed facts need new evidence):"
         ]
         for fact in world.facts:
-            subject = names.get(fact.subject_id, fact.subject_id)
+            subject = fact.subject or names.get(fact.subject_id, fact.subject_id)
             status = (
                 " (DISPUTED: do not choose a version without new evidence)"
                 if fact.status == "disputed" else ""

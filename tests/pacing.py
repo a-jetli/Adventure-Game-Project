@@ -9,12 +9,12 @@ from unittest.mock import Mock, patch
 from game import logs, packet
 from game.engine import EngineState, NPCRecord, PlayerCharacter
 from game.game_logic import (
-    build_prompt_sections, call_llm, campaign_system_prompt, load_system_prompt, _RESPONSE_SCHEMA_TEXT,
+    build_prompt_sections, call_llm, campaign_system_prompt, load_system_prompt, _RESPONSE_SCHEMA_TEXT, build_retrieval_context,
 )
-from game.memory import CampaignStore, MemoryValidationError, StoryActivity
+from game.memory import CampaignStore, MemoryValidationError, StoryActivity, turns_to_archive
 from game.schema import (
     EntityProposal, FactProposal, HookProposal, LLMResponse, MemoryRequest,
-    NarratorMemoryProposals, RelationProposal, TrinketItem,
+    NarratorMemoryProposals, NPCUpdate, RelationProposal, StateChanges, TrinketItem,
 )
 from game.session import CampaignContext, GameSession
 
@@ -149,12 +149,12 @@ class PacingTests(unittest.TestCase):
         for final in (False, True):
             call_llm(client, load_system_prompt(), self.state, "Walk into the hallway.",
                      context=context, force_situation="movement", allow_context_request=not final)
-            prompt = client.chat.completions.parse.call_args.kwargs['messages'][1]['content']
+            prompt = client.chat.completions.parse.call_args.kwargs['messages'][-1]['content']
             self.assertIn(context.pacing, prompt)
             self.assertGreater(prompt.index("STORY PACING"), prompt.index("PLAYER INPUT:"))
         call_llm(client, load_system_prompt(), self.state, "The fight ends.",
                  context=context, force_situation="aftermath", allow_context_request=False)
-        prompt = client.chat.completions.parse.call_args.kwargs['messages'][1]['content']
+        prompt = client.chat.completions.parse.call_args.kwargs['messages'][-1]['content']
         self.assertNotIn("STORY PACING", prompt)
 
     def test_clock_and_system_allowance(self):
@@ -162,7 +162,7 @@ class PacingTests(unittest.TestCase):
         self.assertIn("TIME: 10:30, morning", self.state.to_prompt_string())
         rules = campaign_system_prompt(load_system_prompt(), self.state.player)
         size = packet.estimate_tokens(rules) + packet.estimate_tokens(_RESPONSE_SCHEMA_TEXT)
-        self.assertLessEqual(size, packet.SYSTEM_BUDGET)
+        self.assertLessEqual(size, 16_000)  # paid for on every call
 
 
 class FirstCallContextTests(unittest.TestCase):
@@ -193,10 +193,10 @@ class FirstCallContextTests(unittest.TestCase):
             FactProposal(subject_ref=self.coin, text="A parting gift from Nell."),
             FactProposal(subject_ref=self.thimble, text="Dented on one side.")])
 
-    def packet(self, player_input, context=None, **kwargs):
+    def packet(self, player_input, context=None, ceiling=packet.INPUT_CEILING, **kwargs):
         context = context or self.session.context(player_input)
         return packet.build_context_packet("RULES", build_prompt_sections(
-            self.state, player_input, "dialogue", context=context, **kwargs))
+            self.state, player_input, "dialogue", context=context, **kwargs), ceiling=ceiling)
 
     def test_naming_the_lender_recalls_the_carried_loan(self):
         self.carry_borrowed_key()
@@ -255,6 +255,26 @@ class FirstCallContextTests(unittest.TestCase):
         self.assertIn("On loan from Patch", recalled)
         self.assertEqual(self.session.context(retrieved="REQUESTED RECORD").retrieved, "REQUESTED RECORD")
 
+    def test_past_turns_are_reused_and_only_the_newest_is_marked(self):
+        self.commit()
+        first = self.packet("Wait.").messages(mark_cache=True)
+        self.commit()
+        second = self.packet("Look around.").messages(mark_cache=True)
+        marked = lambda messages: [i for i, m in enumerate(messages) if isinstance(m["content"], list)]
+        plain = lambda m: m["content"][0]["text"] if isinstance(m["content"], list) else m["content"]
+        self.assertEqual(marked(first), [len(first) - 2])
+        self.assertEqual(marked(second), [len(second) - 2])
+        kept = len(first) - 1  # everything but the part that changes each turn
+        self.assertEqual([plain(m) for m in first[:kept]], [plain(m) for m in second[:kept]])
+        self.assertIn("PLAYER INPUT:\nLook around.", second[-1]["content"])
+        self.assertEqual("\n\n".join(plain(m) for m in self.packet("Wait.").messages()[1:]).split(),
+                         self.packet("Wait.").user_message().split())
+
+    def test_history_stays_whole_until_it_nears_the_ceiling(self):
+        turn = "a long scene " * 130
+        self.assertEqual(turns_to_archive([turn] * 300), 0)
+        self.assertGreater(turns_to_archive([turn] * 500), 0)
+
     def test_thread_changes_leave_the_prompt_prefix_alone(self):
         self.commit(hooks=[HookProposal(action="open", title="The missing shipment", summary="Find it.")])
         with self.store._connect() as db:
@@ -277,8 +297,8 @@ class FirstCallContextTests(unittest.TestCase):
             world=("WHERE THEY ARE:\n" + "scenery " * 3000, "QUESTS:\n" + "errand " * 3000,
                    "STABLE MEMORY IDS FOR CURRENT ENGINE STATE:\n- Patch [npc:one]",
                    "DEADLINES: overdue does not mean fulfilled.\n- fact:one"))
-        state = self.packet("Wait.", context).section("state")
-        self.assertLessEqual(state.tokens, packet.STATE_BUDGET)
+        state = self.packet("Wait.", context, ceiling=15_000).section("state")
+        self.assertLess(state.tokens, 12_000)
         for kept in ("ENGINE STATE:", "npc:one", "fact:one", "hook:one"):
             self.assertIn(kept, state.text)
         self.assertNotIn("errand", state.text)
@@ -287,7 +307,7 @@ class FirstCallContextTests(unittest.TestCase):
         self.state.trinkets = [
             TrinketItem(name="Old ledger", text="figures " * 4000),
             TrinketItem(name="Billing notice", text="Pay by noon. " * 100 + "Signed, Nell.")]
-        state = self.packet("Read the notice.").section("state").text
+        state = self.packet("Read the notice.", ceiling=12_000).section("state").text
         self.assertIn("Signed, Nell.", state)
         self.assertNotIn("figures", state)
 
@@ -297,12 +317,12 @@ class FirstCallContextTests(unittest.TestCase):
         item = self.store.resolve_alias("Ledger")
         retrieved = self.session.retrieve(MemoryRequest(entity_ids=[item]))
         self.assertIn("full saved text", retrieved)
-        memory = self.packet("Continue.", CampaignContext(retrieved=retrieved)).section("memory")
+        memory = self.packet("Continue.", CampaignContext(retrieved=retrieved),
+                             ceiling=16_000).section("memory")
         self.assertIn("figures", memory.text)
         self.assertNotIn("LAST LINE", memory.text)
         self.assertNotIn("full saved text", memory.text)
         self.assertIn("PARTIAL", memory.text)
-        self.assertLessEqual(memory.tokens, packet.MEMORY_BUDGET)
 
     def test_every_cut_point_is_honest(self):
         text = (packet.format_document("Note", "Short body.")
@@ -319,9 +339,44 @@ class FirstCallContextTests(unittest.TestCase):
 
     def test_large_first_call_recall_is_shortened_not_dropped(self):
         recall = "FIRST RECORD\n" + "\n".join(f"- fact:{n} | detail" for n in range(6000))
-        memory = self.packet("Wait.", CampaignContext(retrieved=recall)).section("memory")
+        memory = self.packet("Wait.", CampaignContext(retrieved=recall),
+                             ceiling=20_000).section("memory")
         self.assertIn("FIRST RECORD", memory.text)
         self.assertTrue(memory.truncated)
+
+
+class LooksTests(unittest.TestCase):
+    """A description resent every turn gets repeated in the prose."""
+
+    def setUp(self):
+        self.state = EngineState(PlayerCharacter("Ada", "", ""), location="Shop", session_turn=5)
+        self.state.npcs = {"sal": NPCRecord("sal", "Sal", location="Shop", voice="Dry.",
+                                            description="Ink-stained cuffs.", last_seen_turn=5)}
+        self.state.active_npc = "sal"
+
+    def sent(self, player_input="I ask about the map."):
+        return "Ink-stained" in build_retrieval_context(self.state, player_input)
+
+    def test_looks_go_out_once_then_only_with_a_reason(self):
+        sal = self.state.npcs["sal"]
+        self.assertTrue(self.sent())
+        sal.shown_description = sal.description
+        self.assertFalse(self.sent())
+        self.assertIn("Dry.", build_retrieval_context(self.state, "I ask about the map."))
+        self.assertTrue(self.sent("I look at Sal."))
+        self.assertFalse(self.sent("I look around the shop."))
+        sal.last_seen_turn = -20
+        self.assertTrue(self.sent())
+
+    def test_new_looks_count_as_shown_and_survive_a_reload(self):
+        self.state.apply_state_changes(StateChanges(npcs=[
+            NPCUpdate(id="juno", name="Juno", description="A courier in a wet jacket.")]))
+        reloaded, _ = logs.state_from_dict(logs._state_to_dict(self.state))
+        self.assertEqual(reloaded.npcs["juno"].shown_description, "A courier in a wet jacket.")
+        self.assertNotIn("wet jacket", build_retrieval_context(reloaded, "I ask Juno the time."))
+        old = logs._state_to_dict(self.state)
+        old["npcs"]["juno"].pop("shown_description")
+        self.assertIn("wet jacket", build_retrieval_context(logs.state_from_dict(old)[0], "I ask Juno the time."))
 
 
 if __name__ == "__main__":

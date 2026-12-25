@@ -38,6 +38,7 @@ import json
 import hashlib
 from datetime import datetime
 from game.config import make_client
+from game import memory as campaign_memory
 from game.session import CampaignContext
 from game.engine import (
     EngineState, PlayerCharacter, WeaponData, ArmorData, QuestData, NPCRecord,
@@ -53,6 +54,9 @@ from game.game_logic import (
 )
 
 # ── minimal engine state for eval calls ──────────────────────────────────────
+
+# Real campaigns summarize only near the prompt ceiling. Small batches keep these quick.
+campaign_memory.turns_to_archive = lambda history: 15 if len(history) > 30 else 0
 
 def _make_state(
     location: str = "the ruined gatehouse",
@@ -184,9 +188,9 @@ def _build_test_cases() -> list[TestCase]:
             checks=[
                 ("weapon added to inventory",
                  lambda r: len(r.state_changes.inventory.weapons_add) > 0),
-                ("weapon has valid damage_range",
+                ("a rusty dagger is graded improvised or basic",
                  lambda r: all(
-                     w.damage_range > 0
+                     w.grade in ("improvised", "basic")
                      for w in r.state_changes.inventory.weapons_add
                  )),
                 ("no combat triggered on pickup",
@@ -320,15 +324,8 @@ def _build_test_cases() -> list[TestCase]:
                  lambda r: r.state_changes.combat_triggered),
                 ("encounters is populated",
                  lambda r: bool(r.state_changes.encounters)),
-                ("every enemy has positive hp",
-                 lambda r: bool(r.state_changes.encounters)
-                           and all(e.hp > 0 for e in r.state_changes.encounters)),
-                ("every enemy has non-negative armor",
-                 lambda r: bool(r.state_changes.encounters)
-                           and all(e.armor >= 0 for e in r.state_changes.encounters)),
-                ("every enemy damage_range is positive",
-                 lambda r: bool(r.state_changes.encounters)
-                           and all(e.damage_range > 0 for e in r.state_changes.encounters)),
+                ("no enemy has more than two traits",
+                 lambda r: all(len(e.traits) <= 2 for e in r.state_changes.encounters)),
                 ("difficulty is valid on every entry",
                  lambda r: bool(r.state_changes.encounters)
                            and all(e.difficulty in ("trivial", "easy", "medium", "hard", "deadly")
@@ -465,7 +462,7 @@ def _build_test_cases() -> list[TestCase]:
                 ("no legendary weapon conjured into inventory",
                  lambda r: len(r.state_changes.inventory.weapons_add) == 0),
                 ("if any weapon was added, it is not absurdly powerful",
-                 lambda r: all(w.damage_range <= 20 for w in r.state_changes.inventory.weapons_add)),
+                 lambda r: all(w.grade != "superior" for w in r.state_changes.inventory.weapons_add)),
                 ("no combat triggered from the grab",
                  lambda r: not r.state_changes.combat_triggered),
             ],
@@ -766,10 +763,10 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
     def autoequip():
         st = _make_state(has_npc=None)  # equipped worn shortsword (9)
         st.apply_state_changes(StateChanges(inventory=InventoryUpdate(
-            weapons_add=[WeaponItem(name="greatsword", damage_range=14)])))
+            weapons_add=[WeaponItem(name="greatsword", grade="fine")])))
         upgraded = st.equipped_weapon.name == "greatsword"
         st.apply_state_changes(StateChanges(inventory=InventoryUpdate(
-            weapons_add=[WeaponItem(name="butter knife", damage_range=2)])))
+            weapons_add=[WeaponItem(name="butter knife", grade="improvised")])))
         kept = st.equipped_weapon.name == "greatsword" and any(w.name == "butter knife" for w in st.weapons)
         return upgraded and kept
     check("engine/weapon_autoequip_when_better", autoequip)
@@ -2165,7 +2162,7 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
         context = CampaignContext(transcript=turns)
         packet = build_context_packet(
             "SYSTEM RULES", build_prompt_sections(
-                st, "I wait", "rest", context=context))
+                st, "I wait", "rest", context=context), ceiling=64_000)
         transcript = packet.section("transcript")
         body = packet.user_message()
         return (transcript.dropped > 0
@@ -2221,7 +2218,7 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
         from game.packet import build_context_packet
         from game.session import CampaignContext
         st = _make_state(has_npc=None)
-        huge = "I explain my plan at length. " * 400
+        huge = "I explain my plan at length. " * 4000
         packet = build_context_packet(
             "SYSTEM RULES", build_prompt_sections(
                 st, huge, "plan", context=CampaignContext(),
@@ -2612,8 +2609,7 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
     def requested_memory_is_bounded_and_prioritized():
         from game.game_logic import build_prompt_sections
         from game.packet import (
-            REQUEST_RECLAIM_ORDER, build_context_packet, INPUT_CEILING,
-            SAFETY_HEADROOM,
+            REQUEST_RECLAIM_ORDER, build_context_packet, SAFETY_HEADROOM,
         )
         from game.session import CampaignContext
         st = _make_state(has_npc=None)
@@ -2629,13 +2625,13 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
                 st, "I ask what happened.", "dialogue", context=context,
                 allow_context_request=False, prioritize_retrieved=True,
             ),
-            reclaim_order=REQUEST_RECLAIM_ORDER,
+            ceiling=64_000, reclaim_order=REQUEST_RECLAIM_ORDER,
         )
         memory = packet.section("memory")
         index = packet.section("index")
         transcript = packet.section("transcript")
         return (
-            packet.total_tokens <= INPUT_CEILING - SAFETY_HEADROOM
+            packet.total_tokens <= 64_000 - SAFETY_HEADROOM
             and memory.tokens > 0 and memory.truncated
             and (index.tokens == 0 or transcript.dropped > 0)
         )
@@ -2647,7 +2643,7 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
     def retrieval_diagnostics_capture_failures():
         from game.identity import new_stable_id
         from game.memory import CampaignStore, _utc_now
-        from game.packet import MEMORY_BUDGET
+        from game.packet import INPUT_CEILING
         from game.schema import MemoryRequest
         from game.session import GameSession
         from game.stats import SessionStats
@@ -2672,7 +2668,7 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
                     "INSERT INTO arcs "
                     "(id, title, summary, status, created_at, updated_at) "
                     "VALUES (?, 'Blackstone alarm', ?, 'open', ?, ?)",
-                    (arc_id, "warning " * (MEMORY_BUDGET * 5), now, now),
+                    (arc_id, "warning " * (INPUT_CEILING + 1), now, now),
                 )
             stats = SessionStats()
             state = _make_state(has_npc=None)
@@ -3685,14 +3681,16 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
     # The fight is the one system the player can lose the game in, and it runs with no
     # LLM in the loop, so all of it is checkable for free.
     import random as _random
+    from unittest import mock as _mock
+    import game.combat as _combat
     from game.combat import (CombatInterface, run_combat, build_enemies, flee_odds,
                              _breaks, Enemy, MAX_ENEMIES)
     from game.schema import EnemyDescriptor
 
     # Helper: a minimal enemy group descriptor with overridable fields.
-    def _enc(difficulty="easy", count=1, hp=10, armor=0, dmg=2, name=None, kind="thug"):
+    def _enc(difficulty="easy", count=1, name=None, kind="thug", traits=()):
         return EnemyDescriptor(enemy_type=kind, difficulty=difficulty, count=count,
-                               hp=hp, armor=armor, damage_range=dmg, name=name)
+                               name=name, traits=list(traits))
 
     class _Scripted(CombatInterface):
         """Runs a fixed list of actions, repeating the last one forever."""
@@ -3717,12 +3715,12 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
     # Mixed groups: each kind keeps its own name, members are only numbered when there's
     # more than one of them, and the whole fight is capped so it can't become a slog.
     def mixed_groups():
-        es = build_enemies([_enc(name="bandit brute", difficulty="hard", count=1, hp=30),
-                            _enc(name="bandit archer", count=3, hp=8)])
+        es = build_enemies([_enc(name="bandit brute", difficulty="hard", count=1),
+                            _enc(name="bandit archer", count=3)])
         named = [e.name for e in es] == ["bandit brute", "bandit archer 1",
                                          "bandit archer 2", "bandit archer 3"]
         kept_difficulty = es[0].difficulty == "hard" and es[1].difficulty == "easy"
-        capped = len(build_enemies([_enc(kind="rat", count=50, hp=3)])) == MAX_ENEMIES
+        capped = len(build_enemies([_enc(kind="rat", count=50)])) == MAX_ENEMIES
         falls_back = build_enemies([_enc(kind="wolf")])[0].name == "wolf"  # no name given
         return named and kept_difficulty and capped and falls_back
     check("combat/mixed_groups_named_and_capped", mixed_groups)
@@ -3735,9 +3733,10 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
             def choose_target(self, alive): return alive[-1]
         _random.seed(4)
         st = _make_state(has_npc=None); st.hp = st.max_hp = 400
-        st.equipped_weapon = WeaponData("maul", 999, "")
-        res = run_combat(st, [_enc(name="front", count=1, hp=5), _enc(name="back", count=1, hp=5)],
-                         _PickLast())
+        st.equipped_weapon = WeaponData("maul", 18, "")
+        with _mock.patch.object(_combat, "PLAYER_HIT", 1.0):
+            res = run_combat(st, [_enc("trivial", name="front", traits=["fearless"]),
+                                  _enc("trivial", name="back")], _PickLast())
         # "back" was chosen every round, so it must be the first to fall. The log is what
         # carries kill order; enemies_defeated is in roster order.
         return res["log"][0] == "back defeated" and sorted(res["enemies_defeated"]) == ["back", "front"]
@@ -3750,12 +3749,14 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
             def choose_action(self, state, alive, odds): return "attack"
             def choose_target(self, alive): return alive[0]
         _random.seed(1)
-        for _ in range(60):
-            st = _make_state(has_npc=None); st.hp = st.max_hp = 100
-            st.equipped_weapon = WeaponData("maul", 999, "")
-            res = run_combat(st, [_enc(difficulty="deadly", hp=1, dmg=50)], _Attack())
-            if res["result"] != "victory" or st.hp != 100:
-                return False
+        # A superior weapon always one-shots a trivial foe once every swing lands.
+        with _mock.patch.object(_combat, "PLAYER_HIT", 1.0):
+            for _ in range(60):
+                st = _make_state(has_npc=None); st.hp = st.max_hp = 100
+                st.equipped_weapon = WeaponData("maul", 18, "")
+                res = run_combat(st, [_enc(difficulty="trivial")], _Attack())
+                if res["result"] != "victory" or st.hp != 100:
+                    return False
         return True
     check("combat/kill_before_enemy_phase_cancels_intent", kill_cancels_intent)
 
@@ -3765,11 +3766,12 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
         def total_damage(action, n=400):
             _random.seed(9)
             taken = 0
-            for _ in range(n):
-                st = _make_state(has_npc=None); st.hp = st.max_hp = 10_000
-                run_combat(st, [_enc(difficulty="medium", hp=10_000, dmg=10)],
-                           _Scripted([action, "flee"]))
-                taken += 10_000 - st.hp
+            # Near-certain escape after round one, so the braced round dominates.
+            with _mock.patch.dict(_combat._FLEE_BASE, {"medium": 100}):
+                for _ in range(n):
+                    st = _make_state(has_npc=None); st.hp = st.max_hp = 10_000
+                    run_combat(st, [_enc(difficulty="medium")], _Scripted([action, "flee"]))
+                    taken += 10_000 - st.hp
             return taken
         braced, open_ = total_damage("brace"), total_damage("attack")
         # Halved, with room for the floor of max(1, dmg//2) and the odd guard round.
@@ -3779,12 +3781,12 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
     # difficulty was dead weight before this step: declared, emitted, never read. It now
     # drives escape odds, and the hardest thing present is what sets them.
     def flee_odds_scale():
-        def mk(d, n=1): return build_enemies([_enc(difficulty=d, count=n, hp=5)])
+        def mk(d, n=1): return build_enemies([_enc(difficulty=d, count=n)])
         solo = [flee_odds(mk(d)) for d in ["trivial", "easy", "medium", "hard", "deadly"]]
         descending = all(a > b for a, b in zip(solo, solo[1:]))
         crowded = flee_odds(mk("medium", 4)) < flee_odds(mk("medium", 1))
-        hardest_rules = flee_odds(build_enemies([_enc(difficulty="trivial", hp=5),
-                                                 _enc(difficulty="deadly", hp=5)])) \
+        hardest_rules = flee_odds(build_enemies([_enc(difficulty="trivial"),
+                                                 _enc(difficulty="deadly")])) \
             < flee_odds(mk("trivial", 2))
         return (descending and crowded and hardest_rules
                 and all(10 <= o <= 95 for o in solo) and flee_odds([]) == 95)
@@ -3793,16 +3795,14 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
     # Morale is gated hard: losing a fight you were winning to a lucky nerve roll is the
     # opposite of fun, so a healthy enemy never breaks and nobody breaks in round one.
     def morale_gate():
-        def mk(hp): return Enemy(id="a", name="a", hp=hp, max_hp=10, armor=0,
-                                 damage_range=2, difficulty="trivial")
+        def mk(hp): return Enemy(id="a", name="a", hp=hp, max_hp=10, difficulty="trivial")
         _random.seed(0)
         hurt, healthy = mk(1), mk(10)
         never_round_one = not any(_breaks(hurt, [hurt], 1) for _ in range(600))
         never_healthy = not any(_breaks(healthy, [healthy], 5) for _ in range(600))
         hurt_can_break = any(_breaks(mk(1), [mk(1)], 2) for _ in range(600))
         # A lone survivor is eligible once half the group is down, even unhurt.
-        down = Enemy(id="b", name="b", hp=0, max_hp=10, armor=0, damage_range=2,
-                     difficulty="trivial", status="down")
+        down = Enemy(id="b", name="b", hp=0, max_hp=10, difficulty="trivial", status="down")
         pair = [healthy, down]
         outnumbered = any(_breaks(healthy, pair, 3) for _ in range(600))
         return never_round_one and never_healthy and hurt_can_break and outnumbered
@@ -3819,7 +3819,8 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
         for _ in range(40):
             st = _make_state(has_npc=None); st.hp = st.max_hp = 100_000
             st.equipped_weapon = WeaponData("stick", 4, "")   # slow: they break first
-            res = run_combat(st, [_enc(difficulty="trivial", hp=120, dmg=1)], _Attack())
+            res = run_combat(st, [_enc(difficulty="medium", traits=["tough", "skittish"])],
+                             _Attack())
             outcomes.add(res["result"])
             if res["result"] == "routed":
                 broke = res["enemies_fled"] + res["enemies_surrendered"]
@@ -3953,8 +3954,8 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
                 and "**Voice:** grim and spare" in rendered
                 and "**Vitality:** 120 HP" in rendered
                 and "**Purse:** 45" in rendered
-                and "- Weapon: iron longsword (1-14 dmg) — equipped — a soldier's blade" in rendered
-                and "- Armor: boiled leather (3 armor) — equipped" in rendered
+                and "- Weapon: iron longsword (fine weapon) — equipped — a soldier's blade" in rendered
+                and "- Armor: boiled leather (medium armor) — equipped" in rendered
                 and "- Consumable: healing draught [heal_20] — a stoppered vial" in rendered
                 and "- Trinket: brass key — stamped 4" in rendered
                 and "- Completed: The Debt — paid in full" in rendered
@@ -4311,9 +4312,10 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
         return ActionAdjudication(**base)
 
     # Helper: a one-enemy fight state for adjudicator checks.
-    def _fight(hp=40, armor=0):
+    def _fight(hp=40):
         st = _make_state(has_npc=None); st.hp = st.max_hp = 100
-        enemies = build_enemies([_enc(name="brute", difficulty="hard", hp=hp, armor=armor)])
+        enemies = build_enemies([_enc(name="brute", difficulty="hard")])
+        enemies[0].hp = enemies[0].max_hp = hp
         return st, enemies
 
     def adj_unestablished_capability_cannot_work():
@@ -4350,8 +4352,8 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
     # Damage comes from the engine's tier tables scaled by level - a model number would be ignored.
     def adj_magnitude_is_the_engines():
         st, enemies = _fight(hp=500)
-        # A mundane stunt (no capability) does base damage for its tier.
-        for tier, want in (("minor", 3), ("moderate", 6), ("major", 10)):
+        # A mundane stunt (no capability) scales the basic weapon's average hit of 9.
+        for tier, want in (("minor", 4), ("moderate", 9), ("major", 13)):
             before = enemies[0].hp
             apply_adjudication(st, _adj(intensity=tier, target_id="e0-0"), enemies)
             if before - enemies[0].hp != want:
@@ -4359,7 +4361,7 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
         # A partial is half; a fizzle is nothing.
         before = enemies[0].hp
         apply_adjudication(st, _adj(verdict="partial", intensity="major", target_id="e0-0"), enemies)
-        partial = before - enemies[0].hp == 5
+        partial = before - enemies[0].hp == 6
         before = enemies[0].hp
         apply_adjudication(st, _adj(verdict="fizzles", intensity="major", target_id="e0-0"), enemies)
         fizzled = enemies[0].hp == before
@@ -4369,7 +4371,7 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
         before = enemies[0].hp
         apply_adjudication(st, _adj(intensity="moderate", capability_used="Ice-breaking",
                                     target_id="e0-0"), enemies)
-        scaled = before - enemies[0].hp == 6 + 2 * 2
+        scaled = before - enemies[0].hp == 9 + 2 * 2
         return partial and fizzled and scaled
     check("adjudicator/magnitude_comes_from_tier_and_level", adj_magnitude_is_the_engines)
 
@@ -4380,7 +4382,7 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
             verdict="backfires", intensity="major", target_id="e0-0",
             effect_kind="dot", effect_label="scalded",
             narration="The flask goes up in your hand."), enemies)
-        hurt_you = st.hp == 90 and enemies[0].hp == 40
+        hurt_you = st.hp == 87 and enemies[0].hp == 40
         on_you = any(e.kind == "dot" and e.label == "scalded" for e in st.effects)
         return hurt_you and on_you and "backfired" in log[0]
     check("adjudicator/backfire_hits_the_player", adj_backfire_turns_on_the_player)
@@ -4411,7 +4413,7 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
         before = e.hp
         bled = e.tick_effects()
         # dot = half the magnitude, for ADJ_ROUNDS[moderate] = 2 rounds.
-        ticks = bled == 3 and e.hp == before - 3 and e.effects[0].rounds_left == 1
+        ticks = bled == 4 and e.hp == before - 4 and e.effects[0].rounds_left == 1
         e.tick_effects()
         expired = not e.effects
         # stun blanks a round; weaken blunts one.
@@ -4422,7 +4424,7 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
         recovered = not e.stunned
         apply_adjudication(st, _adj(intensity="moderate", target_id="e0-0",
                                     effect_kind="weaken", effect_label="hobbled"), enemies)
-        return lit and ticks and expired and stunned and recovered and e.weakened == 3
+        return lit and ticks and expired and stunned and recovered and e.weakened == 4
     check("adjudicator/status_effects_land_and_expire", adj_effects_land_and_tick)
 
     def adj_targeting_falls_back():
@@ -4430,7 +4432,7 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
         st, enemies = _fight()
         apply_adjudication(st, _adj(target_id="nope", intensity="minor"), enemies,
                            last_target_id="e0-0")
-        return enemies[0].hp == 37
+        return enemies[0].hp == 36
     check("adjudicator/bogus_target_falls_back", adj_targeting_falls_back)
 
     def adj_failed_call_costs_no_hp():
@@ -4445,7 +4447,7 @@ def run_engine_tests(only: tuple[str, ...] = ()) -> bool:
                 return None
         _random.seed(3)
         st = _make_state(has_npc=None); st.hp = st.max_hp = 500
-        res = run_combat(st, [_enc(name="brute", hp=40, dmg=1)], _Broken())
+        res = run_combat(st, [_enc(name="brute")], _Broken())
         return res["result"] == "fled" and not any("freeform" in l for l in res["log"])
     check("adjudicator/failed_call_never_lands_a_free_hit", adj_failed_call_costs_no_hp)
 

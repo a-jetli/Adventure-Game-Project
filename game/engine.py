@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 
 from game.identity import normalize_alias
+from game.regions import enter_place
 
 
 # How many combat rounds a consumable buff lasts when applied.
@@ -49,11 +50,29 @@ EFFECT_KINDS = ("damage", "armor", "dot", "stun", "weaken")
 DEBUFF_KINDS = ("dot", "stun", "weaken")
 
 
+# The narrator grades gear in words; saves keep the number each grade stands for. Each
+# number is also the top of the band an old save's free-form number falls into.
+WEAPON_VALUES = {"improvised": 6, "basic": 10, "fine": 14, "superior": 18}
+ARMOR_VALUES = {"none": 0, "light": 2, "medium": 5, "heavy": 8}
+
+
+def _grade(value: int, values: dict[str, int]) -> str:
+    return next((g for g, top in values.items() if value <= top), list(values)[-1])
+
+
 @dataclass
 class WeaponData:
     name: str
     damage_range: int
     description: str = ""
+
+    @property
+    def grade(self) -> str:
+        return _grade(self.damage_range, WEAPON_VALUES)
+
+    @property
+    def label(self) -> str:
+        return f"{self.name} ({self.grade} weapon)"
 
 
 @dataclass
@@ -61,6 +80,14 @@ class ArmorData:
     name: str
     armor_value: int
     description: str = ""
+
+    @property
+    def grade(self) -> str:
+        return _grade(self.armor_value, ARMOR_VALUES)
+
+    @property
+    def label(self) -> str:
+        return self.name if self.grade == "none" else f"{self.name} ({self.grade} armor)"
 
 
 @dataclass
@@ -109,6 +136,9 @@ class NPCRecord:
     ties: list[dict] = field(default_factory=list)
     last_seen_turn: int = 0
     aliases: list[str] = field(default_factory=list)
+    # The looks the player has already read about. Resending them every turn makes
+    # the narrator repeat them.
+    shown_description: str = ""
 
     @property
     def label(self) -> str:
@@ -229,6 +259,7 @@ class Condition:
     saps: bool = False
     earned_turn: int = 0
     earned_day: int = 0
+    heals_day: int | None = None  # an injury: the engine ends it on this day
 
 
 
@@ -275,6 +306,9 @@ class EngineState:
     charge_marker_day: int = 1          # day the reserves were last topped up
     # Lasting-but-not-permanent things riding on the character (see Condition).
     conditions: list[Condition] = field(default_factory=list)
+    # A fight still being played: the turn that started it and its last saved round,
+    # so a closed or crashed game resumes it (see driver._play_fight).
+    fight: dict | None = None
     # The world's slow weather (see Front). Front proposals are currently deferred;
     # signs will surface through ordinary world facts if reintroduced. Resolved fronts stay in
     # the list as history (they're few - the cap keeps it so).
@@ -288,6 +322,10 @@ class EngineState:
     location_types: dict[str, str] = field(default_factory=dict)
     location_graph: dict[str, dict[str, str]] = field(default_factory=dict)
     location_descriptions: dict[str, str] = field(default_factory=dict)  # place -> short gist
+    # Region seeds (see game/regions.py): name -> seed in the order drawn, and place -> name.
+    world_seed: int = 0
+    regions: dict[str, dict] = field(default_factory=dict)
+    place_region: dict[str, str] = field(default_factory=dict)
     session_turn: int = 0
     # When True this is a "logged save": the driver appends a full per-turn trace to
     # data/diagnostics/traces/<slot>.md. A debug aid, off by default,
@@ -351,6 +389,7 @@ class EngineState:
         moved_from: str | None = None
         if changes.location:
             prev_location = self.location
+            enter_place(self, changes.location, changes.region)
             self.location = changes.location
             if normalize_alias(prev_location) != normalize_alias(changes.location):
                 moved_from = normalize_alias(prev_location)
@@ -384,7 +423,8 @@ class EngineState:
                 for n in type(inv).model_fields
             })
         for w in inv.weapons_add:
-            weapon = WeaponData(name=w.name, damage_range=w.damage_range, description=w.description)
+            weapon = WeaponData(name=w.name, damage_range=WEAPON_VALUES[w.grade],
+                                description=w.description)
             self.weapons.append(weapon)
             # auto-equip if better than current
             if weapon.damage_range > self.equipped_weapon.damage_range:
@@ -392,7 +432,8 @@ class EngineState:
         self.weapons = [w for w in self.weapons if w.name not in inv.weapons_remove]
 
         for a in inv.armor_add:
-            armor = ArmorData(name=a.name, armor_value=a.armor_value, description=a.description)
+            armor = ArmorData(name=a.name, armor_value=ARMOR_VALUES[a.grade],
+                              description=a.description)
             self.armor.append(armor)
             if armor.armor_value > self.equipped_armor.armor_value:
                 self.equipped_armor = armor
@@ -458,7 +499,8 @@ class EngineState:
             ):
                 rec.location = self.location
             if upd.description:
-                rec.description = upd.description
+                # The narrator writes this on the turn it describes them.
+                rec.description = rec.shown_description = upd.description
             if upd.voice:
                 rec.voice = upd.voice
             if upd.temperament:
@@ -746,6 +788,8 @@ class EngineState:
             self.hp = min(self.max_hp, self.hp + self.VITALITY_BUMP)
         # A turned day refills what rest restores.
         self.refresh_charges()
+        for c in [c for c in self.conditions if c.heals_day and self.day >= c.heals_day]:
+            self.end_condition(c.name)
 
     def add_advancement(self, kind: str, name: str, description: str = "") -> bool:
         """Record a named advancement and clear the pending request. Ignores kinds we
@@ -903,6 +947,20 @@ class EngineState:
             self.hp = min(self.max_hp, self.hp + self.CONDITION_SAP)
         return cond
 
+    INJURY_DAYS = {"beating": 2, "lethal": 7}
+
+    def injure(self, stakes: str, name: str = "", description: str = "") -> Condition | None:
+        """Hang a fight's injury on the character. The engine decides when and for how
+        long; the narrator only names it. The same injury again restarts its clock."""
+        name = (name or "").strip() or ("Bruised" if stakes == "beating" else "Wounded")
+        heals = self.day + self.INJURY_DAYS.get(stakes, 7)
+        if not self.find_condition(name):
+            self.add_condition(name, description, saps=True)
+        cond = self.find_condition(name)
+        if cond is not None:
+            cond.heals_day = max(cond.heals_day or 0, heals)
+        return cond
+
     def _conditions_string(self) -> str:
         parts = []
         for c in self.conditions:
@@ -924,22 +982,11 @@ class EngineState:
             c.charges = c.max_charges
 
     # ── adjudicated actions (the freeform half of combat) ─────────────────────
-    # The model judges the fiction and hands back a tier. These turn a tier into the
-    # numbers, which stay the engine's. Tunable; measure before trusting.
-    ADJ_BASE = {"minor": 3, "moderate": 6, "major": 10}
-    ADJ_PER_LEVEL = 2          # a practised capability hits harder than a lucky stunt
+    # The model judges the fiction and hands back a tier; combat.py turns it into damage.
     ADJ_ROUNDS = {"minor": 1, "moderate": 2, "major": 3}
-    ADJ_VERDICT_SCALE = {"works": 1.0, "partial": 0.5, "fizzles": 0.0, "backfires": 1.0}
     # An enemy has to be genuinely losing before it can be talked into giving up, or a
     # good line would end any fight. Engine decides that from HP, not from the prose.
     SUBMIT_HP_FRACTION = 0.5
-
-    def adjudicated_magnitude(self, intensity: str, verdict: str, level: int) -> int:
-        """Tier + established capability level → damage. The one place a described
-        action becomes a number, and the model never gets a say in it."""
-        base = self.ADJ_BASE.get(intensity, self.ADJ_BASE["moderate"])
-        raw = (base + self.ADJ_PER_LEVEL * max(0, level)) * self.ADJ_VERDICT_SCALE.get(verdict, 0.0)
-        return max(0, int(raw))
 
     def spend_charge(self, name: str) -> bool:
         """Spend one use of a draining capability. False when it isn't established, has
@@ -985,6 +1032,19 @@ class EngineState:
                 parts.append(f"{label}: {', '.join(shown)}{extra}")
         return " | ".join(parts) or "none yet"
 
+    def _standing_string(self) -> str:
+        """How the gear fares at full HP, in the encounter words. Thresholds come from
+        the seeded simulation in tests/combat.py."""
+        score = (list(WEAPON_VALUES).index(self.equipped_weapon.grade)
+                 + list(ARMOR_VALUES).index(self.equipped_armor.grade))
+        if score < 2:
+            return "at full HP, medium is safe, hard is a real risk, deadly means run or be clever"
+        if score < 4:
+            return "at full HP, hard is usually won, deadly means run or be clever"
+        if score < 6:
+            return "at full HP, hard is safe, deadly is a gamble"
+        return "at full HP, deadly is about an even fight"
+
     def to_prompt_string(self) -> str:
         time_label = self._time_label()
         clock_minutes = round(self.time_of_day * 60) % (24 * 60)
@@ -1001,7 +1061,8 @@ TIME: {clock_minutes // 60:02d}:{clock_minutes % 60:02d}, {time_label} (day {sel
 WEATHER: {self.weather or "not established yet"}
 HP: {self.hp}/{self.max_hp}
 COIN: {self.coin if self.coin is not None else "not tracked yet — when money first matters, establish a fitting purse with coin_delta"}
-EQUIPPED: {self.equipped_weapon.name} (1-{self.equipped_weapon.damage_range} dmg) | {self.equipped_armor.name} ({self.equipped_armor.armor_value} armor)
+EQUIPPED: {self.equipped_weapon.label} | armor: {self.equipped_armor.label}
+STANDING: {self._standing_string()}
 INVENTORY: {self._inventory_string()}
 ACTIVE EFFECTS: {self._effects_string()}
 EARNED (permanent — let these colour how they act and how people treat them): {self._advancements_string()}

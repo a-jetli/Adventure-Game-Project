@@ -33,11 +33,11 @@ from game.combat import CombatInterface, run_combat
 from game.game_logic import (
     handle_local_command, call_llm, load_system_prompt,
     format_inventory_display, SEED_INSTRUCTION, _disposition_word,
-    run_adjudication, classify_situation,
+    run_adjudication, classify_situation, looks_to_send, format_journal,
     PLAY_AS_ACTION,
 )
 from game.memory import CampaignStore, MemoryValidationError
-from game.schema import NarratorMemoryProposals
+from game.schema import LLMResponse, NarratorMemoryProposals
 from game.session import GameSession
 
 # Optional debug/judging tooling (see the top-level debugging/ package). Imported
@@ -168,9 +168,9 @@ def _entity_info_for_ui(state: EngineState, store=None) -> dict[str, str]:
         info[place] = place + ("\n" + "\n".join(lines) if lines else "")
 
     for w in state.weapons:
-        info[w.name] = f"{w.name} (1-{w.damage_range} dmg)" + (f"\n{w.description}" if w.description else "")
+        info[w.name] = w.label + (f"\n{w.description}" if w.description else "")
     for a in state.armor:
-        info[a.name] = f"{a.name} ({a.armor_value} armor)" + (f"\n{a.description}" if a.description else "")
+        info[a.name] = a.label + (f"\n{a.description}" if a.description else "")
     for c in state.consumables:
         tag = f" ({c.effect})" if c.effect else ""
         info[c.name] = f"{c.name}{tag}" + (f"\n{c.description}" if c.description else "")
@@ -406,7 +406,7 @@ COMMANDS_HELP = (
     "Type anything to act — talk, move, fight, search. New here? Try /tutorial.\n"
     "Quick read-outs:\n"
     "  /inventory · /hp · /coin · /time · /weather · /location · /map\n"
-    "  /quests · /rumors · /people · /chronicle\n"
+    "  /quests · /rumors · /people · /chronicle · /journal\n"
     "Do things:\n"
     "  /use [item] · /equip [item] · /read [doc] · /save [name]\n"
     "Other:\n"
@@ -480,7 +480,7 @@ TUTORIAL_PAGES = [
         "In a fight you get buttons: Attack, Act, Brace, Use Item, Flee. Each enemy\n"
         "shows what it's about to do, and the engine always does exactly that, so a\n"
         "wind-up is your cue to brace or to kill it first. Act lets you type anything\n"
-        "at all: a trick, a threat, a working. It has to be something you could\n"
+        "at all: a trick, a threat, a working, or giving up. It has to be something you could\n"
         "actually do, and the world decides how it lands."
     )),
 ]
@@ -783,103 +783,103 @@ def _resume_session(ui: GameUIProtocol, client, state, recent_transcript, store=
     inv = format_inventory_display(state)
     inv_title, _, inv_body = inv.partition("\n")
     ui.add_panel(inv_title, inv_body)
+    journal = format_journal(store, limit=6) if store else ""
+    if journal:
+        ui.add_panel("Recently", journal)
     if recent_transcript:
         ui.add_system("Last completed turn:", instant=True)
         ui.add_narrative(recent_transcript[-1], instant=True)
 
 
-def _handle_defeat(ui: GameUIProtocol, client, system_prompt, state, context, session):
-    """Combat defeat is a setback, not a Game Over. The player survives at a sliver
-    of HP; the LLM narrates the aftermath (captured, robbed, left for dead) on a
-    forced 'defeat' beat, and the cost lands in state through the normal schema.
-    The story continues from here rather than the app closing."""
-    state.hp = max(1, state.max_hp // 5)
-    # Surviving a beating leaves something behind — the narrator names the mark on the
-    # next turn. Progression isn't only upward.
-    state.request_advancement("wound")
-    _refresh_ui(ui, state)
-    ui.start_loading()
-    aftermath, streamed = _call_turn(
-        ui, client, system_prompt, state,
-        "[You were defeated. Narrate the aftermath.]", force_situation="defeat",
-        context=context, allow_context_request=False, store=session.store)
-    ui.stop_loading()
-    if aftermath is None:
-        ui.add_combat_text("Beaten down and bleeding, you somehow cling to life.")
-        return "", NarratorMemoryProposals()
-    if aftermath.context_request is not None:
-        return "", NarratorMemoryProposals()
-    try:
-        session.prepare_memory(aftermath.memory_proposals)
-    except MemoryValidationError:
-        if streamed[0]:
-            ui.discard_narrative_stream()
-        ui.add_system("The aftermath contained invalid memory links and was discarded.")
-        return "", NarratorMemoryProposals()
-    before = _state_to_dict(state, [])
-    try:
-        _land_turn(ui, state, aftermath, streamed, "[defeat]", counts_as_turn=False)
-    except ValueError:
-        _restore_state(state, before)
-        if streamed[0]:
-            ui.discard_narrative_stream()
-        _refresh_ui(ui, state)
-        ui.add_system("The aftermath's proposed changes were rejected; the combat result is kept.")
-        return "", NarratorMemoryProposals()
-    trace.turn(state, "[defeat aftermath]", "defeat", aftermath, stats=session_stats)
-    return aftermath.narrative, aftermath.memory_proposals
+_AFTERMATH_PROMPTS = {
+    "victory": "[The fight is over. You came out on top. Narrate the aftermath and "
+               "any spoils. If anyone broke or surrendered, say where that left them.]",
+    "fled": "[You broke off the fight and got clear. Narrate the aftermath and what "
+            "the combat log shows changed. Do not invent an additional injury "
+            "or lost possession merely because you fled.]",
+    # Nobody died: they broke. The interesting part is what's left standing there,
+    # and that's the player's call to make, not the narrator's.
+    "routed": "[Their nerve went and the fight ended without you killing anyone. "
+              "Narrate the aftermath: who ran, and who is still here with their hands "
+              "open. Leave what happens to them in the player's hands. Do not decide "
+              "it for them.]",
+    "yielded": "[You gave up the fight and they let you live. Narrate what the winners "
+               "do now. Leave the player's response to the player.]",
+    "defeat": "[You were defeated. Narrate the aftermath.]",
+}
+_BEATING_NOTE = (" It was a beating, not a killing: nobody died, anyone down is out "
+                 "cold, and a loss means knocked down, not left for dead.")
+_INJURY_NOTE = " The fight left them injured: name the injury in `condition`."
 
 
 def _handle_combat_aftermath(ui: GameUIProtocol, client, system_prompt, state, result,
-                             context, session):
-    """A won or broken-off fight gets a short closing beat, so victory isn't just a
-    dice log handed back: spoils land in inventory, a notable outcome is recorded, and
-    the scene settles. Mirrors _handle_defeat for the non-defeat outcomes. The combat
-    log line is already in the turn's transcript block, so the narrator can see how it
-    went, including who died, who ran, and who gave up."""
-    prompts = {
-        "victory": "[The fight is over. You came out on top. Narrate the aftermath and "
-                   "any spoils. If anyone broke or surrendered, say where that left them.]",
-        "fled": "[You broke off the fight and got clear. Narrate the aftermath and what "
-                "the combat log shows changed. Do not invent an additional injury "
-                "or lost possession merely because you fled.]",
-        # Nobody died: they broke. The interesting part is what's left standing there,
-        # and that's the player's call to make, not the narrator's.
-        "routed": "[Their nerve went and the fight ended without you killing anyone. "
-                  "Narrate the aftermath: who ran, and who is still here with their hands "
-                  "open. Leave what happens to them in the player's hands. Do not decide "
-                  "it for them.]",
-    }
-    prompt = prompts.get(result, prompts["victory"])
+                             context, session, stakes: str = "lethal",
+                             injured: bool = False):
+    """Every fight gets a short closing beat, so a result isn't just a dice log handed
+    back: spoils land, a notable outcome is recorded, the scene settles. A defeat is a
+    setback, not a Game Over: the player survives at a sliver of HP and the narrator
+    says what it cost. The combat log line is already in the turn's transcript block,
+    so the narrator can see who went down, who ran, and who gave up.
+
+    Python decides whether the fight left an injury and how long it lasts; the reply
+    only names it, and a plain name stands in when it doesn't."""
+    defeat = result == "defeat"
+    if defeat:
+        state.hp = max(1, state.max_hp // 5)
+        if stakes == "lethal":
+            # Surviving a killing fight leaves something permanent; the narrator names
+            # the mark on the next turn.
+            state.request_advancement("wound")
+        _refresh_ui(ui, state)
+    prompt = _AFTERMATH_PROMPTS.get(result, _AFTERMATH_PROMPTS["victory"])
+    prompt = prompt[:-1] + (_BEATING_NOTE if stakes == "beating" else "") \
+        + (_INJURY_NOTE if injured else "") + "]"
+    situation = "defeat" if defeat else "aftermath"
+
+    def finish(text="", proposals=None, grant=None):
+        if injured:
+            cond = state.injure(stakes, grant.name if grant else "",
+                                grant.description if grant else "")
+            if cond is not None:
+                ui.add_system(f"✦ Something rides on you now — {cond.name} (/hp shows it)")
+            _refresh_ui(ui, state)
+        return text, proposals or NarratorMemoryProposals()
+
     ui.start_loading()
     aftermath, streamed = _call_turn(ui, client, system_prompt, state, prompt,
-                                     force_situation="aftermath",
-                                     context=context,
+                                     force_situation=situation, context=context,
                                      allow_context_request=False, store=session.store)
     ui.stop_loading()
     if aftermath is None:
-        return "", NarratorMemoryProposals()
+        if defeat:
+            ui.add_combat_text("Beaten down, you somehow get back up." if stakes == "beating"
+                               else "Beaten down and bleeding, you somehow cling to life.")
+        return finish()
     if aftermath.context_request is not None:
-        return "", NarratorMemoryProposals()
+        return finish()
     try:
         session.prepare_memory(aftermath.memory_proposals)
     except MemoryValidationError:
         if streamed[0]:
             ui.discard_narrative_stream()
         ui.add_system("The aftermath contained invalid memory links and was discarded.")
-        return "", NarratorMemoryProposals()
+        return finish()
+    grant = aftermath.state_changes.condition if injured else None
+    if grant is not None:
+        aftermath.state_changes.condition = None  # landed below as the injury
     before = _state_to_dict(state, [])
     try:
-        _land_turn(ui, state, aftermath, streamed, "[aftermath]", counts_as_turn=False)
+        _land_turn(ui, state, aftermath, streamed, f"[{situation}]", counts_as_turn=False)
     except ValueError:
         _restore_state(state, before)
         if streamed[0]:
             ui.discard_narrative_stream()
         _refresh_ui(ui, state)
         ui.add_system("The aftermath's proposed changes were rejected; the combat result is kept.")
-        return "", NarratorMemoryProposals()
-    trace.turn(state, "[combat aftermath]", "aftermath", aftermath, stats=session_stats)
-    return aftermath.narrative, aftermath.memory_proposals
+        return finish()
+    trace.turn(state, "[defeat aftermath]" if defeat else "[combat aftermath]", situation,
+               aftermath, stats=session_stats)
+    return finish(aftermath.narrative, aftermath.memory_proposals, grant)
 
 
 def pause_menu(ui: GameUIProtocol, state: EngineState):
@@ -957,27 +957,46 @@ def opening_menu(ui: GameUIProtocol) -> tuple[str, str | None]:
 
 # ── combat ────────────────────────────────────────────────────────────────────
 
+class FightInterrupted(Exception):
+    """The window closed mid-fight. The last saved round stands and resumes on reopen."""
+
+
 class GUICombatInterface(CombatInterface):
     """Drives the docked panel. The engine loop stays synchronous and blocks here for
     every decision; the panel never covers the transcript, so the player can read the
     scene that started the fight while they choose."""
 
-    def __init__(self, ui: GameUIProtocol, title: str, client=None):
+    def __init__(self, ui: GameUIProtocol, title: str, client=None, on_checkpoint=None):
         self.ui = ui
         self.title = title
         self.client = client          # only needed for the freeform adjudicator call
         self.session_stats = session_stats
         self._last_target_id: str | None = None
+        self.lines: list[str] = []  # every fight line shown, so a resume can replay them
+        self.on_checkpoint = on_checkpoint
+        self.resumed = False
+
+    def _require_open(self):
+        # A closed window must not read as a choice: "flee" here would end, and save,
+        # a fight the player never finished.
+        if not self.ui.running:
+            raise FightInterrupted
 
     def show_intro(self):
-        self.ui.begin_combat_intro(f"COMBAT — {self.title}", flashes=1, interval=0.18)
-        self.ui.wait_for_combat_intro()
-        self.ui.open_combat_panel(f"COMBAT — {self.title}")
+        if not self.resumed:
+            self.ui.begin_combat_intro(self.title, flashes=1, interval=0.18)
+            self.ui.wait_for_combat_intro()
+        self.ui.open_combat_panel(self.title)
 
     def log(self, message: str, animate: bool = False):
+        self.lines.append(message)
         self.ui.add_combat_text(message, animate=animate)
         if animate:
             self.ui.wait_for_text_output()
+
+    def checkpoint(self, progress: dict):
+        if self.on_checkpoint:
+            self.on_checkpoint({**progress, "lines": list(self.lines)})
 
     def on_player_action_complete(self):
         self.ui.wait_for_text_output()
@@ -998,26 +1017,23 @@ class GUICombatInterface(CombatInterface):
             ],
             "player": {
                 "hp": state.hp, "max_hp": state.max_hp,
-                "weapon": f"{state.equipped_weapon.name} "
-                          f"({state.equipped_weapon.damage_range + state.damage_buff})"
-                          f"{state.buff_label('damage')}",
-                "armor": f"{state.equipped_armor.armor_value + state.armor_buff}"
-                         f"{state.buff_label('armor')}",
+                "weapon": state.equipped_weapon.label + state.buff_label("damage"),
+                "armor": state.equipped_armor.grade + state.buff_label("armor"),
                 "buffs": "" if state._effects_string() == "none" else state._effects_string(),
             },
         }
 
     def choose_action(self, state: EngineState, alive, odds: int) -> str:
-        # The flee % is shown, not hidden: this game already prints its dice to the
-        # player ("rolled 8 - 2 armor"), and running is a decision they should get to
-        # make with real information.
+        # The flee % is shown, not hidden: running is a decision the player should get
+        # to make with real information.
         choice = self.ui.get_combat_action(
             [("Attack", "attack"), ("Act", "act"), ("Brace", "brace"),
              ("Use Item", "item"), (f"Flee {odds}%", "flee")])
-        # Esc (delivered as "__back__"), quit/exit, or a torn-down UI all read as "flee"
-        # — the safe disengage — so a stray Back never falls through as an invalid action
-        # that silently hands the enemies a free round.
-        if not self.ui.running or choice in ("quit", "exit", "__back__"):
+        self._require_open()
+        # Esc (delivered as "__back__") or quit/exit reads as "flee", the safe
+        # disengage, so a stray Back never falls through as an invalid action that
+        # silently hands the enemies a free round.
+        if choice in ("quit", "exit", "__back__"):
             return "flee"
         return choice
 
@@ -1026,18 +1042,22 @@ class GUICombatInterface(CombatInterface):
         focus = next((i for i, e in enumerate(alive) if e.id == self._last_target_id), 0)
         choice = self.ui.get_combat_action(
             [(e.name, e.id) for e in alive], focus=focus)
+        self._require_open()
         target = next((e for e in alive if e.id == choice), alive[focus])
         self._last_target_id = target.id
         return target
 
     def get_action_text(self) -> str:
-        return self.ui.get_combat_text("describe what you do…")
+        text = self.ui.get_combat_text("describe what you do…")
+        self._require_open()
+        return text
 
     def adjudicate(self, state: EngineState, action_text: str, enemies):
         """The one place a fight reaches the model. Costs a call, so it only runs when
         the player actually types something."""
         enemy_block = "\n".join(
-            f"- {e.id} | {e.name} | {e.hp}/{e.max_hp} HP | armor {e.armor}"
+            f"- {e.id} | {e.name} | {e.hp}/{e.max_hp} HP | {e.difficulty}"
+            + (f" {', '.join(e.traits)}" if e.traits else "")
             + (f" | {', '.join(x.name for x in e.effects)}" if e.effects else "")
             for e in enemies) or "(none standing)"
         state_block = (
@@ -1055,12 +1075,14 @@ class GUICombatInterface(CombatInterface):
         )
         self.ui.start_loading()
         try:
-            return run_adjudication(
+            verdict = run_adjudication(
                 self.client, action_text, state_block, enemy_block,
                 state._capabilities_string(), scene_block,
                 session_stats=self.session_stats)
         finally:
             self.ui.stop_loading()
+        self._require_open()
+        return verdict
 
     def choose_item(self, state: EngineState) -> int | None:
         usable = state.consumables
@@ -1068,6 +1090,7 @@ class GUICombatInterface(CombatInterface):
                    for idx, i in enumerate(usable)]
         options.append(("Cancel", "cancel"))
         item_choice = self.ui.get_combat_action(options)
+        self._require_open()
         if item_choice in ("cancel", "quit", "exit", "__back__"):  # Esc = "__back__"
             return None
         try:
@@ -1085,18 +1108,119 @@ def _encounter_title(encounters) -> str:
     return f"{total} against you"
 
 
-def run_combat_ui(ui: GameUIProtocol, state: EngineState, encounters, client=None) -> dict:
-    title = _encounter_title(encounters)
-    ui.add_combat_text(f"═══ COMBAT — {title} ═══", animate=True)
-    ui.wait_for_text_output()
-
-    interface = GUICombatInterface(ui, title, client)
+def run_combat_ui(ui: GameUIProtocol, state: EngineState, encounters, client=None,
+                  stakes: str = "lethal", saved: dict | None = None,
+                  on_checkpoint=None) -> dict:
+    """Play a fight on the panel. `saved` is the last checkpoint of this fight: its
+    lines are shown again and play resumes at the saved round."""
+    title = f"{'BRAWL' if stakes == 'beating' else 'COMBAT'} — {_encounter_title(encounters)}"
+    interface = GUICombatInterface(ui, title, client, on_checkpoint=on_checkpoint)
+    interface.resumed = bool(saved)
+    if saved:
+        for line in saved["lines"]:
+            interface.log(line)
+    else:
+        interface.log(f"═══ {title} ═══", animate=True)
     try:
-        return run_combat(state, encounters, interface)
+        return run_combat(state, encounters, interface, stakes, saved)
     finally:
         # The panel must come down even if the fight raises, or the player is left
         # staring at a dead HUD with no input box.
         ui.close_combat_panel()
+
+
+# A fight that ends at or below this share of max HP leaves an injury.
+INJURY_HP = 0.2
+
+
+def _save_fight(ui: GameUIProtocol, session) -> None:
+    # A failed save only costs the resume point; the turn itself commits at the end.
+    try:
+        session.save()
+    except Exception:
+        ui.add_system("The fight's progress could not be saved.")
+
+
+def _commit_turn(ui: GameUIProtocol, state, session, player_input, response, state_before,
+                 combat=None, aftermath="", aftermath_proposals=None) -> None:
+    """Record one finished turn, or roll back to the last saved one."""
+    try:
+        session.record_turn(
+            player_input=player_input,
+            narrative=response.narrative,
+            state_changes=response.state_changes.model_dump(mode="json"),
+            state_before=state_before,
+            combat=combat,
+            aftermath=aftermath,
+            memory_proposals=_combine_memory_proposals(
+                response.memory_proposals, aftermath_proposals or NarratorMemoryProposals()),
+            recap=response.recap,
+        )
+    except Exception:
+        _restore_state(state, state_before)
+        try:
+            session.save()  # drops a saved mid-fight point so the previous turn stands
+        except Exception:
+            pass
+        ui.end_turn(False)
+        _refresh_ui(ui, state, session.store)
+        ui.add_system("The turn could not be saved, so its state was rolled back.")
+        ui.restore_input(player_input)
+    else:
+        ui.end_turn(True)
+        _refresh_ui(ui, state, session.store)
+
+
+def _play_fight(ui: GameUIProtocol, client, system_prompt, state, session,
+                context=None) -> bool:
+    """Play, or resume, the fight in state.fight and finish its turn as one turn.
+
+    The trigger reply has already landed. The fight is saved when it starts, at the top
+    of every round, and when the last blow falls, so a crash or a closed window resumes
+    from the last of those points. Returns False when the window closed."""
+    fight = state.fight
+    response = LLMResponse.model_validate(fight["reply"])
+    stakes = fight["stakes"]
+    if fight.get("result") is None:
+        def checkpoint(progress):
+            fight.update(progress)
+            _save_fight(ui, session)
+        try:
+            fight["result"] = run_combat_ui(
+                ui, state, response.state_changes.encounters, client, stakes,
+                fight if "round" in fight else None, checkpoint)
+        except FightInterrupted:
+            _restore_state(state, session.store.load_state())
+            return False
+        fight["injured"] = (fight["result"]["result"] == "defeat"
+                            or state.hp <= INJURY_HP * state.max_hp)
+        _save_fight(ui, session)
+        trace.combat(fight["result"], state)  # no-op unless a logged save is open
+        _debug_log(state.session_turn, "[combat]", f"Result: {fight['result']['result']} | "
+                   + ", ".join(fight["result"]["log"]))
+    result = fight["result"]
+    # The turn just played is not in the store yet, so hand the aftermath call its own
+    # transcript block for the fight it has to close out.
+    context = (context or session.context(player_input=fight["input"])).with_turn(
+        "[Current turn]\n" + response.narrative + "\nCombat: " + ", ".join(result["log"]))
+    aftermath_text, aftermath_proposals = _handle_combat_aftermath(
+        ui, client, system_prompt, state, result["result"], context, session,
+        stakes=stakes, injured=fight["injured"])
+    if not ui.running:
+        _restore_state(state, session.store.load_state())
+        return False
+    if getattr(ui, "turn_cancelled", False) is True:
+        _restore_state(state, fight["state_before"])
+        _save_fight(ui, session)
+        ui.end_turn(False)
+        _refresh_ui(ui, state, session.store)
+        ui.restore_input(fight["input"])
+        ui.add_system("The unfinished turn was cancelled. Saved progress is unchanged.")
+        return True
+    state.fight = None
+    _commit_turn(ui, state, session, fight["input"], response, fight["state_before"],
+                 result, aftermath_text, aftermath_proposals)
+    return True
 
 
 # ── game thread ───────────────────────────────────────────────────────────────
@@ -1130,7 +1254,8 @@ def game_thread(ui: GameUIProtocol):
         if loaded:
             state, recent_transcript = loaded
             current_slot = slot
-            _resume_session(ui, client, state, recent_transcript)
+            store = CampaignStore(logs._slot_path(slot))
+            _resume_session(ui, client, state, recent_transcript, store=store)
         else:
             ui.add_system("Save could not be loaded. Starting new game.")
             state, recent_transcript, current_slot, store, session = new_game(
@@ -1152,8 +1277,7 @@ def game_thread(ui: GameUIProtocol):
     if state.logging_on:
         trace.start(_trace_path(current_slot), resume=True)
 
-    if store is None or session is None:
-        store = CampaignStore(logs._slot_path(current_slot))
+    if session is None:
         session = GameSession(
             state,
             store,
@@ -1198,6 +1322,15 @@ def game_thread(ui: GameUIProtocol):
     exit_action = None
     # main loop
     while ui.running:
+        if state.fight:
+            # A fight left open by a crash or a closed window: show the turn that
+            # started it and pick up from its last saved point.
+            ui.add_player_input(state.fight["input"])
+            ui.begin_turn()
+            ui.add_narrative(state.fight["reply"]["narrative"], instant=True)
+            if not _play_fight(ui, client, system_prompt, state, session):
+                break
+            continue
         player_input = ui.get_input()
         if not ui.running:
             break
@@ -1363,8 +1496,11 @@ def game_thread(ui: GameUIProtocol):
             continue
 
         ui.stop_loading()  # no-op if a delta already cleared it
+        looks = looks_to_send(state, player_input)
         try:
             _land_turn(ui, state, response, streamed, player_input)
+            for npc_id in looks:
+                state.npcs[npc_id].shown_description = state.npcs[npc_id].description
         except ValueError:
             _restore_state(state, turn_state_before)
             if streamed[0]:
@@ -1377,32 +1513,16 @@ def game_thread(ui: GameUIProtocol):
         trace.turn(state, player_input, situation, response,
                    stats=session_stats)  # no-op unless a logged save is open
 
-        combat_result = None
-        aftermath_text = ""
-        aftermath_proposals = NarratorMemoryProposals()
         if response.state_changes.combat_triggered and response.state_changes.encounters:
-            combat_result = run_combat_ui(ui, state, response.state_changes.encounters, client)
-            trace.combat(combat_result, state)  # no-op unless a logged save is open
-            _debug_log(state.session_turn, "[combat]", f"Result: {combat_result['result']} | {', '.join(combat_result['log'])}")
-            # The turn just played is not in the store yet, so hand the aftermath
-            # call its own transcript block for the fight it has to close out.
-            aftermath_context = context.with_turn(
-                "[Current turn]\n" + response.narrative
-                + "\nCombat: " + ", ".join(combat_result["log"])
-            )
-            if combat_result["result"] == "defeat":
-                aftermath_text, aftermath_proposals = _handle_defeat(
-                    ui, client, system_prompt, state, aftermath_context, session
-                )
-            else:
-                aftermath_text, aftermath_proposals = _handle_combat_aftermath(
-                    ui, client, system_prompt, state, combat_result["result"],
-                    aftermath_context, session,
-                )
-            _refresh_ui(ui, state)  # HP/gear may have changed in the fight
+            state.fight = {"input": player_input, "reply": response.model_dump(mode="json"),
+                           "state_before": turn_state_before,
+                           "stakes": response.state_changes.combat_stakes}
+            _save_fight(ui, session)
+            if not _play_fight(ui, client, system_prompt, state, session, context):
+                break
+            continue
 
         if not ui.running or getattr(ui, "turn_cancelled", False) is True:
-            # Closing during combat must not save its unfinished live mutations.
             _restore_state(state, turn_state_before)
             ui.end_turn(False)
             if not ui.running:
@@ -1411,29 +1531,7 @@ def game_thread(ui: GameUIProtocol):
             ui.restore_input(player_input)
             ui.add_system("The unfinished turn was cancelled. Saved progress is unchanged.")
             continue
-
-        try:
-            memory_proposals = _combine_memory_proposals(
-                response.memory_proposals, aftermath_proposals
-            )
-            session.record_turn(
-                player_input=player_input,
-                narrative=response.narrative,
-                state_changes=response.state_changes.model_dump(mode="json"),
-                state_before=turn_state_before,
-                combat=combat_result,
-                aftermath=aftermath_text,
-                memory_proposals=memory_proposals,
-            )
-        except Exception:
-            _restore_state(state, turn_state_before)
-            ui.end_turn(False)
-            _refresh_ui(ui, state, store)
-            ui.add_system("The turn could not be saved, so its state was rolled back.")
-            ui.restore_input(player_input)
-        else:
-            ui.end_turn(True)
-            _refresh_ui(ui, state, store)
+        _commit_turn(ui, state, session, player_input, response, turn_state_before)
 
     # Single shutdown path for /quit, pause-menu exits, and normal window close.
     try:
@@ -1479,6 +1577,7 @@ def new_game(ui: GameUIProtocol, client, system_prompt) -> tuple:
     state = EngineState(player=player)
     # Start somewhere in the turning year - not every story opens in spring.
     state.season_offset = random.randrange(state.YEAR_DAYS)
+    state.world_seed = random.randrange(1, 2**31)
     recent_transcript = []
     current_slot = _unique_slot(name)
     store = CampaignStore(logs._slot_path(current_slot))
@@ -1514,6 +1613,7 @@ def new_game(ui: GameUIProtocol, client, system_prompt) -> tuple:
                     state_changes=seed_response.state_changes.model_dump(mode="json"),
                     state_before=state_before,
                     memory_proposals=seed_response.memory_proposals,
+                    recap=seed_response.recap,
                 )
             except Exception:
                 _restore_state(state, state_before)

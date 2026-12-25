@@ -1,4 +1,5 @@
 """Continuity and provider recovery checks. No network or paid calls."""
+from contextlib import nullcontext
 from pathlib import Path
 import json
 import sqlite3
@@ -16,12 +17,14 @@ from pydantic import ValidationError
 from game import config, driver, logs
 from game.api_errors import error_details, retryable, retry_delay
 from game.engine import EngineState, PlayerCharacter
-from game.game_logic import _named_npc_ids, _stream_completion, call_llm
+from game.game_logic import _named_npc_ids, _stream_completion, call_llm, handle_local_command
 from game.memory import CampaignStore, MemoryValidationError, _parse_worker
-from game.schema import AliasProposal, EntityProposal, FactProposal, LLMResponse, NarratorMemoryProposals, NPCUpdate, StateChanges
+from game.schema import AliasProposal, EntityProposal, FactProposal, FactRule, LLMResponse, RuleEffect, NarratorMemoryProposals, NPCUpdate, StateChanges
 from game.session import GameSession
 from game.stats import SessionStats
 from game.uikit import CallControl, TurnCancelled
+
+EXPIRES = FactRule(when="deadline", then=[RuleEffect(kind="end_fact", ref="self")])
 
 
 class ContinuityTests(unittest.TestCase):
@@ -52,7 +55,7 @@ class ContinuityTests(unittest.TestCase):
             return db.execute("SELECT status FROM facts WHERE id=?", (fact,)).fetchone()[0]
 
     def test_temporary_hold_expires_and_keeps_source_and_audit(self):
-        fact = self.arrangement(due_day=1, due_time="09:00", expires_at_deadline=True)
+        fact = self.arrangement(due_day=1, due_time="09:00", consequences=[EXPIRES])
         self.commit(StateChanges(set_time_of_day="08:45"))
         self.assertEqual(self.status(fact), "active")
         self.commit(StateChanges(set_time_of_day="09:00"))
@@ -72,7 +75,7 @@ class ContinuityTests(unittest.TestCase):
         self.assertNotIn(fact, self.store.deadline_context(1, 9))
 
     def test_deadline_survives_reload_and_midnight(self):
-        fact = self.arrangement(due_day=2, due_time="00:15", expires_at_deadline=True)
+        fact = self.arrangement(due_day=2, due_time="00:15", consequences=[EXPIRES])
         self.commit(StateChanges(set_time_of_day="23:45"))
         reopened = CampaignStore(self.path)
         self.assertIn("00:15", reopened.deadline_context(1, 23.75))
@@ -81,14 +84,14 @@ class ContinuityTests(unittest.TestCase):
         self.assertEqual(self.status(fact), "ended")
 
     def test_acquisition_by_alias_ends_only_linked_hold(self):
-        fact = self.arrangement(end_on_acquisition_ref="new:book")
+        fact = self.arrangement(consequences=[FactRule(when="acquired", ref="new:book", then=[RuleEffect(kind="end_fact", ref="self")])])
         self.commit(StateChanges(inventory={"trinkets_add": [{"name": "Other book"}]}))
         self.assertEqual(self.status(fact), "active")
         self.commit(StateChanges(inventory={"trinkets_add": [{"name": "Green book"}]}))
         self.assertEqual(self.status(fact), "ended")
 
     def test_rule_and_end_roll_back_with_failed_save(self):
-        fact = self.arrangement(due_day=1, due_time="09:00", expires_at_deadline=True)
+        fact = self.arrangement(due_day=1, due_time="09:00", consequences=[EXPIRES])
         with patch.object(self.store, "_upsert_state", side_effect=sqlite3.OperationalError("disk full")):
             with self.assertRaises(sqlite3.OperationalError):
                 self.commit(StateChanges(set_time_of_day="09:00"))
@@ -96,17 +99,17 @@ class ContinuityTests(unittest.TestCase):
         self.assertEqual(self.store.load_state()["time_of_day"], 8)
 
     def test_invalid_deadlines_and_nonitem_rules_rejected(self):
-        for rule in (dict(due_day=1), dict(due_time="09:00"), dict(due_day=1,due_time="24:00"),
-                     dict(expires_at_deadline=True)):
+        for rule in (dict(due_day=1), dict(due_time="09:00"), dict(due_day=1,due_time="24:00")):
             with self.assertRaises(ValidationError):
                 FactProposal(subject_ref="new:seller", text="A promise.", **rule)
-        with self.assertRaises(MemoryValidationError):
-            self.session.prepare_memory(NarratorMemoryProposals(
-                new_entities=[EntityProposal(temporary_id="new:seller",kind="person",name="Sal")],
-                facts=[FactProposal(subject_ref="new:seller",text="A hold.",end_on_acquisition_ref="new:seller")]))
+        prepared = self.session.prepare_memory(NarratorMemoryProposals(
+            new_entities=[EntityProposal(temporary_id="new:seller",kind="person",name="Sal")],
+            facts=[FactProposal(subject_ref="new:seller",text="A hold.",consequences=[FactRule(
+                when="acquired", ref="new:seller", then=[RuleEffect(kind="end_fact", ref="self")])])]))
+        self.assertIn("not an item", prepared.facts[0].consequences[0].refusal)
 
     def test_expiration_does_not_round_up_before_deadline(self):
-        fact = self.arrangement(due_day=1, due_time="09:00", expires_at_deadline=True)
+        fact = self.arrangement(due_day=1, due_time="09:00", consequences=[EXPIRES])
         self.state.time_of_day = 8 + 59.9 / 60
         self.commit()
         self.assertEqual(self.status(fact), "active")
@@ -227,18 +230,15 @@ session.record_turn('Interrupted action', 'Unsaved prose', {}, before)
         self.assertEqual(reopened.load_state()["session_turn"], 1)
         self.assertEqual(len(reopened.turns_by_id([1, 2])), 1)
 
-    def test_driver_closing_midcombat_does_not_save_unfinished_changes(self):
+    def fight_turn(self, combat, aftermath=lambda *a, **k: ("", NarratorMemoryProposals()),
+                   fail_save=False):
         self.commit()
-        ui = Mock(running=True)
-        ui.get_input.return_value = "Fight"
+        ui = Mock(running=True, turn_cancelled=False)
+        ui.get_input.side_effect = ["Fight", "/quit"]
         response = LLMResponse(mode="narrate", narrative="A fight starts.", state_changes={
             "combat_triggered": True,
-            "encounters": [dict(enemy_type="guard",name="Guard",hp=10,damage_range=2,armor=0,count=1,difficulty="easy")],
+            "encounters": [dict(enemy_type="guard", name="Guard", count=1, difficulty="easy")],
         })
-        def interrupted_combat(_ui, state, *_args):
-            state.hp = 1
-            ui.running = False
-            return {"result":"fled", "log":["Unfinished fight"]}
         with patch.object(driver,"init_logs"), patch.object(driver.config,"needs_setup",return_value=False), \
              patch.object(driver,"opening_menu",return_value=("load","test")), \
              patch.object(driver,"load_game",return_value=(self.state,[])), \
@@ -246,15 +246,80 @@ session.record_turn('Interrupted action', 'Unsaved prose', {}, before)
              patch.object(driver.config,"make_client",return_value=Mock()), \
              patch.object(driver,"_resume_session"), patch.object(driver,"_refresh_ui"), \
              patch.object(driver,"_call_turn",return_value=(response,[False])), \
-             patch.object(driver,"run_combat_ui",side_effect=interrupted_combat), \
+             patch.object(driver,"run_combat_ui",side_effect=lambda _ui, state, *a: combat(ui, state)), \
              patch.object(driver,"_debug_log"), patch.object(driver,"trace",Mock()), \
-             patch.object(driver,"_handle_combat_aftermath",return_value=("",NarratorMemoryProposals())):
+             patch.object(driver,"_handle_combat_aftermath",side_effect=aftermath), \
+             (patch.object(CampaignStore, "commit_completed_turn",
+                           side_effect=sqlite3.OperationalError("disk full"))
+              if fail_save else nullcontext()):
             driver.game_thread(ui)
-        saved = CampaignStore(self.path).load_state()
-        self.assertEqual(saved["session_turn"],1)
-        self.assertEqual(saved["hp"],self.state.max_hp)
-        self.assertEqual(len(self.store.turns_by_id([1,2])),1)
-        ui.end_turn.assert_called_with(False)
+        return ui, CampaignStore(self.path).load_state()
+
+    def test_driver_closing_midfight_keeps_the_fight_pending_and_unrecorded(self):
+        def closed_mid_round(ui, state):
+            state.hp = 1
+            ui.running = False
+            raise driver.FightInterrupted
+        _, saved = self.fight_turn(closed_mid_round)
+        self.assertEqual(saved["session_turn"], 2)        # the trigger landed, awaiting the fight
+        self.assertEqual(saved["fight"]["input"], "Fight")
+        self.assertEqual(saved["hp"], self.state.max_hp)  # the unfinished round is not saved
+        self.assertEqual(len(self.store.turns_by_id([1, 2])), 1)
+
+    def test_cancel_or_failed_save_during_a_fight_keeps_the_previous_turn(self):
+        won = lambda ui, state: {"result": "victory", "log": ["Guard defeated"], "stakes": "lethal"}
+        def cancelled(ui, *_args, **_kwargs):
+            ui.turn_cancelled = True
+            return "", NarratorMemoryProposals()
+        for case in ("cancel", "failed save"):
+            with self.subTest(case=case):
+                self.setUp()
+                if case == "cancel":
+                    ui, saved = self.fight_turn(won, lambda *a, **k: cancelled(a[0]))
+                else:
+                    ui, saved = self.fight_turn(won, fail_save=True)
+                self.assertEqual(saved["session_turn"], 1)
+                self.assertIsNone(saved["fight"])
+                self.assertEqual(len(self.store.turns_by_id([1, 2])), 1)
+                ui.end_turn.assert_called_with(False)
+
+    def test_recaps_become_a_journal_and_old_saves_gain_one(self):
+        with self.store._connect() as db:
+            db.execute("ALTER TABLE turns DROP COLUMN recap")
+        self.store = self.session.store = CampaignStore(self.path)
+        self.assertIn("Nothing", handle_local_command("journal", self.state, self.store))
+        self.commit()
+        before = logs._state_to_dict(self.state)
+        self.state.apply_state_changes(StateChanges())
+        self.session.record_turn("Wait.", "Sal waves.", {}, before, recap="Sal waved\n from the door.")
+        journal = handle_local_command("journal", self.state, CampaignStore(self.path))
+        self.assertEqual(journal, "Turn 2: Sal waved from the door.")
+
+    def test_driver_sends_looks_once_across_saved_turns(self):
+        self.commit(StateChanges(npcs=[NPCUpdate(id="sal", name="Sal", description="Ink-stained cuffs.")]))
+        self.state.npcs["sal"].shown_description = ""  # as in a save from before looks were tracked
+        self.session.save()
+        ui = Mock(running=True, turn_cancelled=False)
+        ui.get_input.side_effect = ["I greet Sal.", "I ask Sal the time.", "/quit"]
+        reply = LLMResponse(mode="narrate", narrative="Sal nods.", recap="Sal nodded.")
+        client = Mock()
+        client.chat.completions.parse.return_value = SimpleNamespace(
+            usage=None, choices=[SimpleNamespace(message=SimpleNamespace(parsed=reply, refusal=None))])
+        with patch.object(driver, "init_logs"), patch.object(driver.config, "needs_setup", return_value=False), \
+             patch.object(driver, "opening_menu", return_value=("load", "test")), \
+             patch.object(driver, "load_game", return_value=(self.state, [])), \
+             patch.object(logs, "_slot_path", return_value=str(self.path)), \
+             patch.object(driver.config, "make_client", return_value=client), \
+             patch.object(driver, "_streaming_sink", return_value=(None, [False])), \
+             patch.object(driver, "call_llm", side_effect=lambda *a, **k: call_llm(*a, **{**k, "on_delta": None})), \
+             patch.object(driver, "_debug_log"), patch.object(driver, "trace", Mock()):
+            driver.game_thread(ui)
+        prompts = [call.kwargs["messages"][-1]["content"]
+                   for call in client.chat.completions.parse.call_args_list]
+        self.assertEqual(["Ink-stained" in prompt for prompt in prompts], [True, False])
+        self.assertEqual(CampaignStore(self.path).load_state()["npcs"]["sal"]["shown_description"],
+                         "Ink-stained cuffs.")
+        self.assertEqual([line for _, line in CampaignStore(self.path).recaps()], ["Sal nodded."] * 2)
 
 
 class RecoveryTests(unittest.TestCase):

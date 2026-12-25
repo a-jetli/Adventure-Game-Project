@@ -34,6 +34,7 @@ from game.memory import (
     format_recent_transcript,
     mandatory_state_keys,
 )
+from game import memory as campaign_memory
 from game.packet import build_context_packet, format_local_world
 from game.schema import (
     EntityProposal,
@@ -44,6 +45,9 @@ from game.schema import (
     RelationProposal,
 )
 from game.session import CampaignContext
+
+# Real campaigns summarize only near the prompt ceiling. This run exercises summaries.
+campaign_memory.turns_to_archive = lambda history: 15 if len(history) > 30 else 0
 
 
 SCENARIO_ID = "phase7-memory-200-v1"

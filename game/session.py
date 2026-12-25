@@ -6,10 +6,11 @@ import re
 import time
 from dataclasses import dataclass, replace
 
-from game import config, world
+from game import config, relevance, world
 from game.engine import EngineState
 from game.identity import normalize_alias
 from game.memory import (
+    _terms,
     ArcRefreshCandidate,
     CampaignStore,
     CompactionWorker,
@@ -19,7 +20,7 @@ from game.memory import (
     refresh_arc_candidate,
 )
 from game.packet import (
-    MEMORY_BUDGET,
+    INPUT_CEILING,
     estimate_tokens,
     format_document,
     format_local_world,
@@ -78,7 +79,7 @@ def _format_state_entity_ids(state: EngineState, identities: dict) -> str:
         return ""
     return (
         "STABLE MEMORY IDS FOR CURRENT ENGINE STATE:\n"
-        + "\n".join(f"- {name} [{entity_id}]" for name, entity_id in names[:24])
+        + "\n".join(f"- {name} [{entity_id}]" for name, entity_id in names)
     )
 
 
@@ -144,7 +145,8 @@ class GameSession:
     def record_turn(self, player_input: str, narrative: str, state_changes: dict,
                     state_before: dict, combat: dict | None = None,
                     aftermath: str = "",
-                    memory_proposals: NarratorMemoryProposals | None = None) -> int:
+                    memory_proposals: NarratorMemoryProposals | None = None,
+                    recap: str = "") -> int:
         state_data = self._serialize_state(self.state)
         narrator_memory = self.prepare_memory(
             memory_proposals or NarratorMemoryProposals()
@@ -160,6 +162,7 @@ class GameSession:
             combat=combat,
             aftermath=aftermath,
             narrator_memory=narrator_memory,
+            recap=recap,
         )
         self._schedule_background(committed_turn=self.state.session_turn)
         return turn_id
@@ -178,13 +181,9 @@ class GameSession:
         """
         identities = self.store.ensure_entities(_state_entity_records(self.state))
         world = self.store.local_world(self.state.location)
-        world_blocks = format_local_world(world)
-        identity_block = _format_state_entity_ids(self.state, identities)
-        if identity_block:
-            world_blocks.append(identity_block)
-        quests = format_relevant_quests(self.state.quests, world)
-        if quests:
-            world_blocks.append(quests)
+        held = [identities[key] for name in _held_item_names(self.state)
+                if (key := ("item", normalize_alias(name))) in identities]
+        named = []
         if player_input.strip():
             named = self.store.resolve_mentions(player_input)
             # A recorded exit can identify the destination without its proper name.
@@ -193,23 +192,46 @@ class GameSession:
                 if target and target not in named and direction not in {"", "in", "on", "to"} and re.search(
                         rf"(?<!\w){re.escape(direction)}(?!\w)", player_input, re.I):
                     named.append(target)
-            held = [identities[key] for name in _held_item_names(self.state)
-                    if (key := ("item", normalize_alias(name))) in identities]
             focus = [*named, *(e.id for e in world.present if e.id not in held)]
             retrieved = "\n\n".join(part for part in (
                 retrieved, self.store.linked_memory(named),
                 self.store.carried_context(focus, [item for item in held if item not in named]),
             ) if part)
+        index = tuple(self.store.campaign_index())
+        world = self._ranked(world, identities, player_input, named, held,
+                             already_shown="\n".join([*index, retrieved]))
+        world_blocks = format_local_world(world)
+        identity_block = _format_state_entity_ids(self.state, identities)
+        if identity_block:
+            world_blocks.append(identity_block)
+        quests = format_relevant_quests(self.state.quests, world)
+        if quests:
+            world_blocks.append(quests)
         deadlines = self.store.deadline_context(self.state.day, self.state.time_of_day)
         if deadlines:
             world_blocks.append(deadlines)
         return CampaignContext(
-            index=tuple(self.store.campaign_index()),
+            index=index,
             transcript=tuple(format_recent_transcript(self.store.recent_turns())),
             world=tuple(world_blocks),
             retrieved=retrieved,
             pacing=format_story_pacing(self.store.story_activity(), self.state.session_turn),
         )
+
+    def _ranked(self, world, identities, player_input, named, held, already_shown):
+        """Facts and threads in order of how much they matter to this turn."""
+        if world.location is None:
+            return world
+        active = self.state.npcs.get(self.state.active_npc or "")
+        active_id = identities.get(("person", normalize_alias(active.name))) if active else None
+        focus = [entity for entity in (world.location.id, active_id, *held) if entity]
+        linked = self.store.tied_facts([e for e in dict.fromkeys([active_id, *named, *held]) if e])
+        scene = relevance.Scene(
+            turn=self.state.session_turn, words=frozenset(_terms(player_input)),
+            named=frozenset(named), focus=frozenset(focus),
+            around=frozenset(e.id for e in (*world.present, *world.ancestors)),
+            tied=frozenset(fact.subject_id for fact in linked))
+        return relevance.rank(world, linked, scene, _terms, already_shown)
 
     def retrieve(self, request) -> str:
         started = time.perf_counter()
@@ -246,7 +268,7 @@ class GameSession:
                 ambiguous_queries=list(result.ambiguous_queries),
                 estimated_tokens=estimated_tokens,
                 empty=result.found_records == 0,
-                oversized=estimated_tokens > MEMORY_BUDGET,
+                oversized=estimated_tokens > INPUT_CEILING,
                 latency_ms=(time.perf_counter() - started) * 1000,
             ))
         return result.text

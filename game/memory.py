@@ -22,9 +22,11 @@ from typing import TYPE_CHECKING, Annotated, Callable, Literal
 
 from pydantic import BaseModel, Field, create_model, field_validator, model_validator
 
+from game import consequences
 from game.config import reasoning_kwargs
 from game.encounters import encounter_context, initialize_encounters, record_encounters
 from game.identity import new_stable_id, stable_id_kind, normalize_alias
+from game.packet import estimate_tokens
 from game.schema import EntityProposal, MemoryRequest, NarratorMemoryProposals
 from game.stats import CallRecord, usage_counts
 
@@ -34,7 +36,8 @@ if TYPE_CHECKING:
 
 
 SCHEMA_VERSION = 6
-RECENT_TURNS = 30
+# Every turn stays word for word until the unsummarized history passes this size.
+HISTORY_LIMIT_TOKENS = 180_000
 ARCHIVE_BATCH_SIZE = 15
 MAX_BACKGROUND_ATTEMPTS = 3
 STORY_REASONING_EFFORT = "low"
@@ -45,6 +48,11 @@ SEARCH_STOPWORDS = {
 }
 PRESENCE_RELATION = "present at"
 NO_LOCATION = {"", "unknown"}  # normalized values that name no place
+
+
+def turns_to_archive(history: list[str]) -> int:
+    """How many of the oldest turns to summarize now. Usually none."""
+    return ARCHIVE_BATCH_SIZE if sum(map(estimate_tokens, history)) > HISTORY_LIMIT_TOKENS else 0
 
 
 def _visibility_tag(row: sqlite3.Row) -> str:
@@ -308,8 +316,7 @@ class PreparedFact:
     competing_id: str | None = None
     due_day: int | None = None
     due_time: str | None = None
-    expires_at_deadline: bool = False
-    end_on_acquisition_id: str | None = None
+    consequences: tuple[consequences.PreparedRule, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -363,6 +370,9 @@ class WorldFactRecord:
     text: str
     visibility: str
     status: str = "active"
+    turn: int = 0
+    promise: bool = False   # it has a deadline
+    subject: str = ""
 
 
 @dataclass(frozen=True)
@@ -373,6 +383,7 @@ class WorldHook:
     status: str
     anchor_id: str | None
     priority: int
+    turn: int = 0
 
 
 @dataclass(frozen=True)
@@ -801,6 +812,9 @@ class CampaignStore:
             )
             db.executescript(schema + f"PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;")
             initialize_encounters(db)
+            consequences.initialize(db)
+            if "recap" not in {row["name"] for row in db.execute("PRAGMA table_info(turns)")}:
+                db.execute("ALTER TABLE turns ADD COLUMN recap TEXT NOT NULL DEFAULT ''")
             # Existing rows predate the search triggers. Populate only missing IDs so
             # opening a campaign stays idempotent and does not duplicate results.
             db.executescript(
@@ -854,39 +868,12 @@ class CampaignStore:
             (SCHEMA_VERSION, payload, player_name, current_turn, now, now),
         )
 
-    @staticmethod
-    def _apply_fact_rules(db, state_data, turn_id, now):
-        owned_names = [item["name"] for group in ("weapons", "armor", "consumables", "trinkets")
-                       for item in state_data.get(group, [])]
-        owned = {normalize_alias(name) for name in owned_names}
-        owned_ids = set()
-        for name in owned:
-            matches = db.execute("""SELECT DISTINCT a.entity_id FROM entity_aliases a
-                JOIN entities e ON e.id=a.entity_id
-                WHERE a.normalized_alias=? AND e.kind='item'""", (name,)).fetchall()
-            if len(matches) == 1:
-                owned_ids.add(matches[0][0])
-        day, minute = state_data.get("day", 1), int(state_data.get("time_of_day", 0) * 60 + 1e-6)
-        rules = db.execute("""SELECT r.*, f.visibility, e.name AS item_name FROM fact_rules r
-            JOIN facts f ON f.id=r.fact_id LEFT JOIN entities e ON e.id=r.end_on_acquisition_id
-            WHERE f.status='active'""").fetchall()
-        for rule in rules:
-            expired = (rule["expires_at_deadline"] and (day, minute) >= (rule["due_day"], rule["due_minute"]))
-            acquired = rule["end_on_acquisition_id"] in owned_ids
-            if not expired and not acquired:
-                continue
-            db.execute("UPDATE facts SET status='ended', ended_turn_id=? WHERE id=?", (turn_id, rule["fact_id"]))
-            db.execute("""INSERT INTO fact_changes (fact_id,action,source_turn_id,
-                previous_visibility,new_visibility,previous_status,new_status,created_at)
-                VALUES (?,'end',?,?,?,'active','ended',?)""",
-                (rule["fact_id"], turn_id, rule["visibility"], rule["visibility"], now))
-
     def deadline_context(self, day: int, time_of_day: float) -> str:
         with self._connect() as db:
             rows = db.execute("""SELECT f.id,f.text,f.visibility,f.status,r.*,e.name FROM fact_rules r
                 JOIN facts f ON f.id=r.fact_id JOIN entities e ON e.id=f.subject_id
                 WHERE f.status IN ('active','disputed') AND r.due_day IS NOT NULL
-                ORDER BY r.due_day,r.due_minute LIMIT 12""").fetchall()
+                ORDER BY r.due_day,r.due_minute""").fetchall()
         lines = []
         for row in rows:
             current = (day, int(time_of_day * 60 + 1e-6))
@@ -1282,6 +1269,8 @@ class CampaignStore:
                     continue
                 fact_id = new_stable_id("fact")
                 fact_ids_by_key[key] = fact_id
+                due = ((proposal.due_day, int(proposal.due_time[:2]) * 60 + int(proposal.due_time[3:]))
+                       if proposal.due_day is not None else None)
                 prepared_facts.append(PreparedFact(
                     id=fact_id,
                     subject_id=subject_id,
@@ -1289,11 +1278,9 @@ class CampaignStore:
                     visibility=proposal.visibility,
                     due_day=proposal.due_day,
                     due_time=proposal.due_time,
-                    expires_at_deadline=proposal.expires_at_deadline,
-                    end_on_acquisition_id=resolve_entity(proposal.end_on_acquisition_ref, "acquired item"),
+                    consequences=consequences.prepare(
+                        proposal.consequences, fact_id, due, resolve_entity, entity_kind),
                 ))
-                if prepared_facts[-1].end_on_acquisition_id is not None and entity_kind[prepared_facts[-1].end_on_acquisition_id] != "item":
-                    raise MemoryValidationError("acquisition rule must reference an item")
                 continue
 
             fact_id = proposal.fact_ref or ""
@@ -1329,6 +1316,9 @@ class CampaignStore:
                             else proposal.visibility),
                 action=proposal.action,
                 competing_id=competing_id,
+                consequences=tuple(consequences.PreparedRule(
+                    rule.when, None, None, (), "rules belong to a newly established fact")
+                    for rule in proposal.consequences),
             ))
 
         hooks = {row["id"]: row["status"] for row in hook_rows}
@@ -1462,6 +1452,7 @@ class CampaignStore:
         combat: dict | None = None,
         aftermath: str = "",
         narrator_memory: PreparedNarratorMemory | None = None,
+        recap: str = "",
     ) -> int:
         """Commit the source turn, state snapshot, and memory as one update."""
         now = _utc_now()
@@ -1471,8 +1462,8 @@ class CampaignStore:
                 """
                 INSERT INTO turns (
                     turn_number, player_input, narrative, state_changes_json,
-                    accepted_changes_json, combat_json, aftermath, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    accepted_changes_json, combat_json, aftermath, created_at, recap
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     current_turn,
@@ -1483,6 +1474,7 @@ class CampaignStore:
                     json.dumps(combat, ensure_ascii=False) if combat else None,
                     aftermath,
                     now,
+                    " ".join(recap.split()),
                 ),
             )
             turn_id = int(cursor.lastrowid)
@@ -1492,7 +1484,8 @@ class CampaignStore:
                 )
             self._sync_npc_presence(db, state_data, turn_id)
             record_encounters(self, db, turn_id, state_data, state_changes, accepted_changes)
-            self._apply_fact_rules(db, state_data, turn_id, now)
+            consequences.commit(db, narrator_memory.facts if narrator_memory else (),
+                                state_data, turn_id, now)
             self._upsert_state(db, state_data, player_name, current_turn, now)
             db.commit()
             return turn_id
@@ -1642,10 +1635,9 @@ class CampaignStore:
                     fact.id, "establish", None, fact.visibility,
                     None, "active",
                 )
-                if fact.due_day is not None or fact.end_on_acquisition_id is not None:
-                    due_minute = (int(fact.due_time[:2]) * 60 + int(fact.due_time[3:])) if fact.due_time else None
-                    db.execute("INSERT INTO fact_rules VALUES (?,?,?,?,?)",
-                               (fact.id, fact.due_day, due_minute, int(fact.expires_at_deadline), fact.end_on_acquisition_id))
+                if fact.due_day is not None:
+                    db.execute("INSERT INTO fact_rules (fact_id, due_day, due_minute) VALUES (?, ?, ?)",
+                               (fact.id, fact.due_day, int(fact.due_time[:2]) * 60 + int(fact.due_time[3:])))
                 continue
 
             current = db.execute(
@@ -1847,6 +1839,14 @@ class CampaignStore:
             aftermath=row["aftermath"],
         )
 
+    def recaps(self, limit: int = 1000) -> list[tuple[int, str]]:
+        """The player's journal, oldest first: one line per turn that has one."""
+        with self._connect() as db:
+            rows = db.execute(
+                """SELECT turn_number, recap FROM turns WHERE recap <> ''
+                   ORDER BY turn_number DESC LIMIT ?""", (limit,)).fetchall()
+        return [(row["turn_number"], row["recap"]) for row in reversed(rows)]
+
     def recent_turns(self, limit: int | None = None) -> list[TurnRecord]:
         """Return prompt-visible source turns.
 
@@ -1886,7 +1886,7 @@ class CampaignStore:
 
 
     def queue_compaction_job(self) -> str | None:
-        """Persist one oldest-first work item when recent history exceeds its cutoff."""
+        """Persist one oldest-first work item when the full history grows too large."""
         now = _utc_now()
         with self._write_lock, self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1898,13 +1898,13 @@ class CampaignStore:
                            AND j.status = 'accepted'
                            AND t.id BETWEEN j.first_turn_id AND j.last_turn_id
                      )
-                   ORDER BY t.turn_number LIMIT ?""",
-                (RECENT_TURNS + 1,),
+                   ORDER BY t.turn_number""",
             ).fetchall()
-            if len(rows) <= RECENT_TURNS:
+            selected = rows[:turns_to_archive(
+                [self._row_to_turn(row).prompt_text() for row in rows])]
+            if not selected:
                 db.commit()
                 return None
-            selected = rows[:ARCHIVE_BATCH_SIZE]
             turn_ids = [int(row["id"]) for row in selected]
             revision = max(turn_ids)
             dedupe_key = (
@@ -3277,7 +3277,7 @@ class CampaignStore:
                 db.commit()
         return resolved
 
-    def resolve_mentions(self, text: str, limit: int = 8) -> list[str]:
+    def resolve_mentions(self, text: str, limit: int = 64) -> list[str]:
         """Resolve complete entity names and aliases mentioned in free text.
 
         A partial or ambiguous name never becomes an identity guess. Longer aliases
@@ -3324,10 +3324,12 @@ class CampaignStore:
                 FROM facts f
                 JOIN entities e ON e.id = f.subject_id
                 LEFT JOIN fact_rules r ON r.fact_id = f.id
+                LEFT JOIN fact_consequences c ON c.fact_id = f.id AND c.trigger_kind = 'acquired'
+                     AND c.refusal IS NULL
                 WHERE f.status = 'ended' AND f.ended_turn_id IS NOT NULL
-                  AND (f.subject_id IN ({marks})
-                       OR r.end_on_acquisition_id IN ({marks}))
-                ORDER BY r.fact_id IS NULL, f.ended_turn_id DESC, f.id LIMIT ?""",
+                  AND (f.subject_id IN ({marks}) OR c.trigger_ref IN ({marks}))
+                GROUP BY f.id
+                ORDER BY r.fact_id IS NULL AND c.id IS NULL, f.ended_turn_id DESC, f.id LIMIT ?""",
             [*entity_ids, *entity_ids, limit],
         ).fetchall()
 
@@ -3335,18 +3337,18 @@ class CampaignStore:
         self,
         entity_ids: list[str],
         *,
-        max_facts: int = 12,
-        max_relations: int = 10,
-        max_events: int = 6,
-        max_arcs: int = 4,
-        max_hooks: int = 8,
+        max_facts: int = 200,
+        max_relations: int = 100,
+        max_events: int = 40,
+        max_arcs: int = 20,
+        max_hooks: int = 40,
     ) -> str:
         """Render records directly connected to known entity IDs.
 
         This is the conservative automatic-recall path. It follows database links;
         it does not infer identity from similar words.
         """
-        ids = list(dict.fromkeys(entity_ids))[:8]
+        ids = list(dict.fromkeys(entity_ids))
         if not ids:
             return ""
         with self._connect() as db:
@@ -3466,7 +3468,7 @@ class CampaignStore:
         """A loan may be recorded against the item, with only its lender named."""
         if not focus or not items:
             return ""
-        focus = list(dict.fromkeys(focus))[:8]
+        focus = list(dict.fromkeys(focus))
         targets = ",".join("?" for _ in focus)
         held = ",".join("?" for _ in items)
         with self._connect() as db:
@@ -3631,8 +3633,8 @@ class CampaignStore:
             recent_thread_turn=recent['turn_number'] if recent else 0,
         )
 
-    def local_world(self, location_name: str, max_present: int = 16,
-                    max_facts: int = 24, max_hooks: int = 8,
+    def local_world(self, location_name: str, max_present: int = 100,
+                    max_facts: int = 400, max_hooks: int = 100,
                     max_ancestors: int = 4) -> LocalWorld:
         """Read the typed records anchored to where the player is standing.
 
@@ -3673,7 +3675,7 @@ class CampaignStore:
                 """SELECT id, subject_id, relation, object_id, status, note
                    FROM entity_relations
                    WHERE status = 'active' AND (subject_id = ? OR object_id = ?)
-                   ORDER BY id DESC LIMIT 32""",
+                   ORDER BY id DESC""",
                 (location_id, location_id),
             ).fetchall()
 
@@ -3721,17 +3723,12 @@ class CampaignStore:
             ]
             subjects = [location_id, *ancestors, *(e.id for e in present)]
             marks = ",".join("?" for _ in subjects)
-            fact_rows = db.execute(
-                f"""SELECT id, subject_id, text, visibility, status FROM facts
-                    WHERE status IN ('active', 'disputed')
-                      AND subject_id IN ({marks})
-                    ORDER BY source_turn_id DESC LIMIT ?""",
-                [*subjects, max_facts],
-            ).fetchall()
+            facts = self._facts_about(db, subjects, max_facts)
             # Open hooks anchored here, plus the campaign's unanchored open threads.
             hook_rows = db.execute(
-                f"""SELECT id, title, summary, status, anchor_entity_id, priority
-                    FROM hooks
+                f"""SELECT h.id, title, summary, status, anchor_entity_id, priority,
+                           t.turn_number
+                    FROM hooks h JOIN turns t ON t.id = h.last_reinforced_turn_id
                     WHERE status IN ('open', 'dormant')
                       AND (anchor_entity_id IN ({marks}) OR anchor_entity_id IS NULL)
                     ORDER BY (status = 'open') DESC, priority DESC,
@@ -3745,19 +3742,45 @@ class CampaignStore:
             location=entities.get(location_id),
             history=history,
             ancestors=tuple(entities[i] for i in ancestors if i in entities),
-            connections=tuple(connections[:12]),
+            connections=tuple(connections),
             present=tuple(present),
-            facts=tuple(
-                WorldFactRecord(row["id"], row["subject_id"], row["text"],
-                                row["visibility"], row["status"])
-                for row in fact_rows
-            ),
+            facts=facts,
             hooks=tuple(
                 WorldHook(row["id"], row["title"], row["summary"], row["status"],
-                          row["anchor_entity_id"], row["priority"])
+                          row["anchor_entity_id"], row["priority"], row["turn_number"])
                 for row in hook_rows
             ),
         )
+
+    @staticmethod
+    def _facts_about(db: sqlite3.Connection, subjects: list[str],
+                     limit: int) -> tuple[WorldFactRecord, ...]:
+        rows = db.execute(
+            f"""SELECT f.id, f.subject_id, e.name AS subject, f.text, f.visibility, f.status,
+                       COALESCE(t.turn_number, 0) AS turn, r.due_day IS NOT NULL AS promise
+                FROM facts f JOIN entities e ON e.id = f.subject_id
+                LEFT JOIN turns t ON t.id = f.source_turn_id
+                LEFT JOIN fact_rules r ON r.fact_id = f.id
+                WHERE f.status IN ('active', 'disputed')
+                  AND f.subject_id IN ({",".join("?" for _ in subjects)})
+                ORDER BY f.source_turn_id DESC LIMIT ?""", [*subjects, limit])
+        return tuple(WorldFactRecord(
+            row["id"], row["subject_id"], row["text"], row["visibility"], row["status"],
+            row["turn"], bool(row["promise"]), row["subject"]) for row in rows)
+
+    def tied_facts(self, focus: list[str]) -> tuple[WorldFactRecord, ...]:
+        """Facts about whatever is one recorded link away, such as a focused person's sister."""
+        if not focus:
+            return ()
+        marks = ",".join("?" for _ in focus)
+        with self._connect() as db:
+            tied = {row[0] for row in db.execute(
+                f"""SELECT object_id FROM entity_relations
+                    WHERE status = 'active' AND relation <> ? AND subject_id IN ({marks})
+                    UNION SELECT subject_id FROM entity_relations
+                    WHERE status = 'active' AND relation <> ? AND object_id IN ({marks})""",
+                [PRESENCE_RELATION, *focus, PRESENCE_RELATION, *focus])} - set(focus)
+            return self._facts_about(db, sorted(tied), 400) if tied else ()
 
     def entity_names(self, entity_ids: list[str]) -> dict[str, str]:
         """Display names for stable IDs the packet needs to print."""
@@ -3770,7 +3793,7 @@ class CampaignStore:
                 for entity in self._entities_by_id(db, ids).values()
             }
 
-    def campaign_index(self, arc_limit: int = 12) -> list[str]:
+    def campaign_index(self, arc_limit: int = 100) -> list[str]:
         """The compact campaign index: what older memory exists and how to ask for it.
 
         Returned as separate blocks so the packet builder can drop the least
@@ -3780,7 +3803,7 @@ class CampaignStore:
             recent_hooks = db.execute(
                 """SELECT id, title, summary, status FROM hooks
                    WHERE status IN ('open', 'dormant')
-                   ORDER BY last_reinforced_turn_id DESC LIMIT 8"""
+                   ORDER BY last_reinforced_turn_id DESC LIMIT 40"""
             ).fetchall()
             arcs = db.execute(
                 """SELECT id, title, summary, status FROM arcs
@@ -4425,8 +4448,8 @@ def format_recent_transcript(turns: list[TurnRecord]) -> list[str]:
     """One chronological transcript, oldest first, as blocks the packet can trim.
 
     Every supplied turn is offered. The store hands over exactly the turns that
-    have not been archived: the newest RECENT_TURNS, plus any batch a background
-    worker has queued but not yet covered. Those pending turns stay visible so a
+    have not been archived, including any batch a background worker has queued but
+    not yet covered. Those pending turns stay visible so a
     slow worker cannot open a hole in the campaign's memory. The token budget,
     not a fixed count, decides how many of them actually fit.
     """

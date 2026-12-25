@@ -6,6 +6,7 @@ from .engine import (
     Capability, Condition, Front, Rumor,
 )
 from .memory import CampaignStore
+from .regions import campaign_seed
 
 FILE_LOCK = threading.RLock()
 
@@ -102,13 +103,16 @@ def _state_to_dict(state: EngineState, _unused_recent_transcript: list[str] | No
                 "disposition": r.disposition, "description": r.description,
                 "voice": r.voice, "temperament": r.temperament,
                 "ties": r.ties, "last_seen_turn": r.last_seen_turn,
-                "aliases": r.aliases,
+                "aliases": r.aliases, "shown_description": r.shown_description,
             }
             for npc_id, r in state.npcs.items()
         },
         "location_types": state.location_types,
         "location_graph": state.location_graph,
         "location_descriptions": state.location_descriptions,
+        "world_seed": state.world_seed,
+        "regions": state.regions,
+        "place_region": state.place_region,
         "advancements": [
             {"kind": a.kind, "name": a.name, "description": a.description,
              "earned_turn": a.earned_turn, "earned_day": a.earned_day}
@@ -129,9 +133,11 @@ def _state_to_dict(state: EngineState, _unused_recent_transcript: list[str] | No
         "conditions": [
             {"name": c.name, "description": c.description,
              "single_use": c.single_use, "saps": c.saps,
-             "earned_turn": c.earned_turn, "earned_day": c.earned_day}
+             "earned_turn": c.earned_turn, "earned_day": c.earned_day,
+             "heals_day": c.heals_day}
             for c in state.conditions
         ],
+        "fight": state.fight,
         "session_turn": state.session_turn,
         "active_npc": state.active_npc,
         "npc_idle_turns": state.npc_idle_turns,
@@ -280,6 +286,7 @@ def state_from_dict(data: dict) -> tuple[EngineState, list[str]]:
             temperament=r.get("temperament", ""),
             ties=r.get("ties", []),
             aliases=r.get("aliases", []),
+            shown_description=r.get("shown_description", ""),
             last_seen_turn=r.get("last_seen_turn", 0),
         )
         for npc_id, r in data.get("npcs", {}).items()
@@ -320,6 +327,9 @@ def state_from_dict(data: dict) -> tuple[EngineState, list[str]]:
         location_types=location_types,
         location_graph=location_graph,
         location_descriptions=location_descriptions,
+        world_seed=data.get("world_seed") or campaign_seed(player),
+        regions=data.get("regions", {}),
+        place_region=data.get("place_region", {}),
         # Pre-progression saves simply have nothing earned yet — same grace as coin/day.
         advancements=[Advancement(**a) for a in data.get("advancements", [])],
         pending_advancement=data.get("pending_advancement"),
@@ -331,6 +341,7 @@ def state_from_dict(data: dict) -> tuple[EngineState, list[str]]:
         charge_marker_day=data.get("charge_marker_day", 1),
         # Pre-condition saves simply have nothing riding on them - same grace.
         conditions=[Condition(**c) for c in data.get("conditions", [])],
+        fight=data.get("fight"),
         session_turn=data["session_turn"],
         active_npc=active_npc,
         npc_idle_turns=data.get("npc_idle_turns", 0),
@@ -378,10 +389,10 @@ def format_character_sheet(state, known_facts=()) -> str:
         "## Gear",
     ]
     for w in state.weapons:
-        lines.append(gear_line("Weapon", w.name, f"(1-{w.damage_range} dmg)",
+        lines.append(gear_line("Weapon", w.name, f"({w.grade} weapon)",
                                w.description, w is state.equipped_weapon))
     for a in state.armor:
-        lines.append(gear_line("Armor", a.name, f"({a.armor_value} armor)",
+        lines.append(gear_line("Armor", a.name, f"({a.grade} armor)",
                                a.description, a is state.equipped_armor))
     for c in state.consumables:
         lines.append(gear_line("Consumable", c.name, f"[{c.effect}]", c.description))

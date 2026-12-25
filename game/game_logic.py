@@ -9,6 +9,7 @@ from .engine import EngineState, NPCRecord, DEFAULT_SETTING, DEFAULT_TONE
 from .stats import CallRecord, usage_counts, usage_reasoning_tokens
 from .config import MODEL_NARRATIVE, reasoning_kwargs
 from . import config, packet
+from .regions import region_prompt
 from .api_errors import error_details
 
 
@@ -207,13 +208,38 @@ def _named_npc_ids(player_input: str, npcs: dict[str, NPCRecord]) -> list[str]:
     return matched
 
 
-def _npc_card(rec: NPCRecord, npcs: dict[str, NPCRecord] | None = None) -> str:
+LOOKS_AGAIN_AFTER_TURNS = 25
+_LOOKS_CLOSELY = re.compile(
+    r"\b(look(s|ing)? (at|over|closely)|study|studies|examine|inspect|describe|looks? like)\b", re.I)
+
+
+def _focused_npc_ids(state: EngineState, player_input: str) -> list[str]:
+    """The person being talked to, then anyone the player named."""
+    ids = [state.active_npc, *_named_npc_ids(player_input, state.npcs)]
+    return [npc_id for npc_id in dict.fromkeys(ids) if npc_id in state.npcs]
+
+
+def looks_to_send(state: EngineState, player_input: str) -> list[str]:
+    """People in focus whose looks are new, changed, long unseen, or being studied."""
+    closely = _LOOKS_CLOSELY.search(player_input) is not None
+    due = []
+    for npc_id in _focused_npc_ids(state, player_input):
+        rec = state.npcs[npc_id]
+        away = state.session_turn - rec.last_seen_turn
+        if rec.description and (closely or rec.description != rec.shown_description
+                                or away >= LOOKS_AGAIN_AFTER_TURNS):
+            due.append(npc_id)
+    return due
+
+
+def _npc_card(rec: NPCRecord, npcs: dict[str, NPCRecord] | None = None,
+              show_looks: bool = True) -> str:
     lines = [f"{rec.label} (id: {rec.id}) [{rec.role or 'unknown role'}] — disposition {rec.disposition}, last seen turn {rec.last_seen_turn}"]
     if rec.aliases:
         lines.append("  known nicknames: " + ", ".join(rec.aliases))
     if rec.location:
         lines.append(f"  whereabouts: {rec.location}")
-    if rec.description:
+    if rec.description and show_looks:
         lines.append(f"  appearance: {rec.description}")
     if rec.voice:
         lines.append(f"  voice: {rec.voice}")
@@ -294,17 +320,10 @@ def build_retrieval_context(state: EngineState, player_input: str) -> str:
         blocks.append("PEOPLE HERE (present at this location):\n" + "\n".join(lines))
 
     # NPC CARD(S) — deep recall for whoever is in focus or named this turn.
-    deep_ids = []
-    if state.active_npc:
-        deep_ids.append(state.active_npc)
-    for npc_id in _named_npc_ids(player_input, state.npcs):
-        if npc_id not in deep_ids:
-            deep_ids.append(npc_id)
-    for npc_id in deep_ids:
-        rec = state.npcs.get(npc_id)
-        if not rec:
-            continue
-        card = _npc_card(rec, state.npcs)
+    looks = looks_to_send(state, player_input)
+    for npc_id in _focused_npc_ids(state, player_input):
+        rec = state.npcs[npc_id]
+        card = _npc_card(rec, state.npcs, show_looks=npc_id in looks)
         blocks.append(f"NPC CARD — {rec.label}:\n{card}")
 
     # Rumors in the air: talk, explicitly not truth. The narrator holds the line
@@ -370,6 +389,8 @@ def handle_local_command(cmd: str, state: EngineState, store=None):
                 out += f"\n- {c.name}" + (f" ({', '.join(tags)})" if tags else "")
                 if c.description:
                     out += f" — {c.description}"
+                if c.heals_day:
+                    out += f" (heals on day {c.heals_day})"
         return out
     if word in ("time", "clock", "day", "season"):
         return f"Day {state.day}, {state._time_label()} ({state.season_label()})"
@@ -392,6 +413,8 @@ def handle_local_command(cmd: str, state: EngineState, store=None):
         return format_npc_directory(state, store.known_facts() if store else (), identities)
     if word in ("chronicle", "world", "facts", "history"):
         return format_world_chronicle(store.known_facts() if store else ())
+    if word in ("journal", "recap"):
+        return (store and format_journal(store)) or "Nothing in the journal yet."
     if word in ("rumors", "rumor", "talk"):
         return format_rumors(state)
     if word == "read":
@@ -401,11 +424,11 @@ def handle_local_command(cmd: str, state: EngineState, store=None):
         for w in state.weapons:
             if w.name.lower() == item_name:
                 state.equipped_weapon = w
-                return f"Equipped: {w.name} (1-{w.damage_range} dmg)"
+                return f"Equipped: {w.label}"
         for a in state.armor:
             if a.name.lower() == item_name:
                 state.equipped_armor = a
-                return f"Equipped: {a.name} ({a.armor_value} armor)"
+                return f"Equipped: {a.label}"
         return f"'{item_name}' not found in inventory."
 
     if word == "use":
@@ -451,8 +474,8 @@ def format_inventory_display(state: EngineState) -> str:
         "Inventory",
         f"Purse: {state.coin if state.coin is not None else '—'}",
         "Equipment:",
-        f"- Weapon: {state.equipped_weapon.name} (1-{state.equipped_weapon.damage_range} dmg)",
-        f"- Armor:  {state.equipped_armor.name} ({state.equipped_armor.armor_value} armor)",
+        f"- Weapon: {state.equipped_weapon.label}",
+        f"- Armor:  {state.equipped_armor.label}",
         "Bag (spares):",
         f"- Weapons: {names(_spare_names(state.weapons, state.equipped_weapon.name))}",
         f"- Armor: {names(_spare_names(state.armor, state.equipped_armor.name))}",
@@ -566,6 +589,10 @@ def format_read(state: EngineState, target: str) -> str:
     if match is None:
         return f"Read\nNothing readable called '{target}' in your pack."
     return f"{match.name}\n{match.text}"
+
+
+def format_journal(store, limit: int = 1000) -> str:
+    return "\n".join(f"Turn {number}: {recap}" for number, recap in store.recaps(limit))
 
 
 def format_world_chronicle(known_facts=()) -> str:
@@ -703,21 +730,18 @@ a person whose room is recorded; do not leave location null after entering it.""
         packet.SectionSpec(
             name="index",
             title="CAMPAIGN INDEX — what older memory exists and how to ask for it:",
-            budget=packet.INDEX_BUDGET,
             blocks=index_blocks,
             empty_text="Nothing has been summarized yet; every turn so far is below.",
         ),
         packet.SectionSpec(
             name="transcript",
             title="RECENT TURNS — the source record, oldest first:",
-            budget=packet.TRANSCRIPT_BUDGET,
             blocks=transcript_blocks,
             drop="head",   # the oldest turn leaves the prompt first
             empty_text="No completed turns yet.",
         ),
         packet.SectionSpec(
             name="state",
-            budget=packet.STATE_BUDGET,
             blocks=(
                 f"ENGINE STATE:\n{state.to_prompt_string()}",
                 *essential,
@@ -733,7 +757,6 @@ a person whose room is recorded; do not leave location null after entering it.""
         packet.SectionSpec(
             name="memory",
             title="RETRIEVED MEMORY:",
-            budget=packet.MEMORY_BUDGET,
             blocks=(retrieved,),
             pinned=(0,),   # shorten recall from its tail, never drop it whole
             empty_text="No stored memory was requested.",
@@ -770,6 +793,9 @@ def build_beat_guidance(state, player_input, situation) -> str:
         if arrival_note:
             blocks.append("IF THIS MOVE OPENS ONTO SOMEWHERE NEW, run it as an arrival "
                           f"instead of a quick move:\n{arrival_note}")
+    region = region_prompt(state, situation in ("opening", "arrival", "movement", "travel", "explore"))
+    if region:
+        blocks.append(region)
     # The engine has decided the player earned something permanent (it counts the
     # milestones so this can't be talked into existence); the narrator's only job is
     # to NAME it from what they've actually been doing.
@@ -815,7 +841,6 @@ def call_llm(client, system_prompt, state, player_input, model=MODEL_NARRATIVE,
         reclaim_order=(packet.REQUEST_RECLAIM_ORDER if prioritize_retrieved
                        else packet.RECLAIM_ORDER),
     )
-    user_message = prompt.user_message()
 
     t_start = time.perf_counter()
     first_narrative_ms = None
@@ -832,10 +857,7 @@ def call_llm(client, system_prompt, state, player_input, model=MODEL_NARRATIVE,
     request_kwargs = dict(
         model=model,
         max_completion_tokens=4000,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user",   "content": user_message},
-        ],
+        messages=prompt.messages(mark_cache=config.supports_cache_marks()),
         response_format=LLMResponse,
         **reasoning_kwargs(),
     )
@@ -945,6 +967,8 @@ ADJUDICATOR_SYSTEM_PROMPT = (
     "- `submit` is for talking, frightening, or shaming someone out of the fight. Use it "
     "whenever it fits; the engine decides whether they're beaten enough for it to land, "
     "so you don't have to.\n"
+    "- `yield` is the player giving up the fight: surrendering, begging off, throwing "
+    "down. Use it only when they clearly mean to stop.\n"
     "- Scale honestly. `major` is rare and costly. Most good ideas are `moderate`.\n\n"
     "GENRE: whatever the setting is. The same judgment serves a hedge-witch's working, a "
     "netrunner's ICE-breaker, a jammed clockwork limb, a thrown lantern, or a lie. Name "

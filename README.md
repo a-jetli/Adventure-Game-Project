@@ -68,7 +68,7 @@ flowchart TD
 A batch is a saved job for the background worker.
 
 ```text
-31 turns awaiting summarization
+history grows past the limit
         |
         +-- oldest 15 --> saved job --> background LLM proposal
         |                                      |
@@ -77,17 +77,21 @@ A batch is a saved job for the background worker.
         |                           story events, optional arcs,
         |                           added facts and thread updates
         |
-        +-- newest 16 remain recent after acceptance
+        +-- newer turns stay word for word after acceptance
 
-All 31 original turns remain in source history.
+Every original turn remains in source history.
 ```
-When unsummarized history exceeds 30 turns, the engine queues the oldest 15. One background worker per campaign processes them while play continues. It returns proposed records rather than writing to the save itself. When the player next submits input, the game loop checks the result and saves accepted memory before building the next prompt. It does not wait another 30 turns. Keeping these writes in the game loop prevents background work from changing records midway through a turn.
+Every turn is sent word for word until the unsummarized history passes an estimated 180,000 tokens, which takes hundreds of turns. The engine then queues the oldest 15. One background worker per campaign processes them while play continues. It returns proposed records rather than writing to the save itself. When the player next submits input, the game loop checks the result and saves accepted memory before building the next prompt. Keeping these writes in the game loop prevents background work from changing records midway through a turn.
 
 Until acceptance, those turns remain eligible for the recent transcript, subject to the prompt budget. After three unsuccessful worker attempts, the engine creates a basic event from source excerpts. The original turns remain stored in either case.
 
 ### Encounter history
 
 The game records visits, physical meetings and acquisitions as they happen. The narrator can see first and last encounters and the last confirmed place. A remote call does not count as a meeting. Existing saves start recording encounters on the next completed turn. Earlier turns remain searchable.
+
+### Regions
+
+When the player enters a new region, the model names it and the engine draws name syllables, a mood, a livelihood and two customs. The result stays with that region for the whole campaign, and recent draws are not repeated. Customs are sent on arrival only. Edit the lists in `prompts/region_seeds.toml`.
 
 ## World reviews
 
@@ -101,7 +105,15 @@ Each narrator call gets the system rules, a compact event and story arc index, r
 
 Location IDs and connections identify local information. The first narrator call also includes relevant carried items. When the player uses an established name or alias, the engine includes linked records automatically. Broader word search happens when the LLM privately requests more information. It can request entities, events, arcs, or source excerpts before one final response. Its instructions encourage a lookup when an established detail could affect the turn, rather than guessing or avoiding that part of the story.
 
-The input ceiling is an estimated 64,000 tokens, including 3,200 reserved for headroom, to limit per-turn cost and latency. Sections have their own allowances; excess text is dropped or shortened for that call, not deleted from the save. The second call uses the same ceiling. Change `INPUT_CEILING`, `SAFETY_HEADROOM`, and the relevant section budgets in `game/packet.py`, then restart. Keep the chosen model's input and output limits in mind. Unused space stays empty.
+One ceiling covers the whole prompt: an estimated 250,000 tokens. OpenAI charges double above 272,000. If a prompt passes the ceiling, the oldest turns are left out of that call first. Nothing is deleted from the save. The player's own input is limited to an estimated 20,000 tokens so a large paste cannot push out the story. Change `INPUT_CEILING` and `INPUT_BUDGET` in `game/packet.py` or `HISTORY_LIMIT_TOKENS` in `game/memory.py`, then restart. Lower them for a model with a smaller input limit.
+
+Each past turn is its own message, and the newest one carries an OpenAI cache mark. Past turns never change, so OpenAI can charge the cached rate for them. Other providers receive the same messages without the mark.
+
+A person's looks are sent when the player first meets them, when the looks change, after 25 turns apart, or when the player looks closely. Their role, voice and temperament are sent whenever they are in focus.
+
+## Combat
+
+The narrator picks a danger level, up to two traits and gear grades. Python sets every number from them and runs the rounds. A fight is saved at the start of each round, so closing the game or a crash resumes it there. A brawl kills nobody, and typing that you give up ends any fight as a loss. Injuries heal after 2 days in the campaign for a brawl or 7 for a deadly fight.
 
 ## Code and saves
 
@@ -113,6 +125,10 @@ The input ceiling is an estimated 64,000 tokens, including 3,200 reserved for he
 | `game/session.py` | One live campaign and acceptance of background results |
 | `game/memory.py` | Database records, lookups, saved jobs, and worker calls |
 | `game/encounters.py`, `game/world.py` | Encounter history and background world reviews |
+| `game/regions.py` | Region seeds and which region a place belongs to |
+| `game/relevance.py` | Points that order facts and open threads for the current turn |
+| `game/consequences.py` | Rules the narrator attaches to a fact, such as an item hold that ends at 18:00 |
+| `game/combat.py` | Fight rounds and every combat number |
 | `game/packet.py` | Prompt layout and size limits |
 
 Saves live in `data/campaigns/`, readable exports in `data/exports/`, and optional diagnostics in `data/diagnostics/`. `GAME_DATA_DIR` changes that root. SQLite is authoritative; editing a Markdown export does not change a save. Run only one game process against a given campaign file.
@@ -151,6 +167,6 @@ Your provider and models must support the structured responses the game uses; an
 
 New game opens a free-text form for your name, background, setting, tone, and extra notes. Gray examples are suggestions, not presets. Leave the setting blank for medieval fantasy, or describe any world you want. Your setting, tone, and notes are saved and included in both the engine-state text and system prompt on every narrator call. There are no starter classes, sheet imports, or character carry-over steps.
 
-Use `/tutorial` for an introduction and `/help` for commands. `/inventory`, `/people`, `/quests`, and `/chronicle` show what the campaign has recorded.
+Use `/tutorial` for an introduction and `/help` for commands. `/inventory`, `/people`, `/quests`, and `/chronicle` show what the campaign has recorded. `/journal` lists one line per turn, and reopening a campaign shows the latest six.
 
 Type `/` to see matching commands; Right Arrow accepts the inline completion. Click an underlined name to read its description and nicknames in Inspect, below World. Use your terminal's font or zoom settings to enlarge the interface.

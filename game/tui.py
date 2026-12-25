@@ -79,7 +79,7 @@ _COMMANDS = [
 _COMMAND_COMPLETIONS = (
     "/theme", "/time", "/tutorial", "/inventory", "/map", "/hp", "/people",
     "/quests", "/rumors", "/read", "/save", "/load", "/sheet", "/help",
-    "/weather", "/coin", "/location", "/chronicle", "/use", "/equip",
+    "/weather", "/coin", "/location", "/chronicle", "/journal", "/use", "/equip",
     "/settings", "/quit", "/cancel",
 )
 
@@ -1941,6 +1941,9 @@ class GameApp(App):
         panel.border_title = title
         panel.display = True
         self.query_one("#cmd", Input).display = False
+        # The panel takes more rows than the follow margin, so new fight lines would
+        # land out of sight.
+        self.call_after_refresh(self._scroll_end, force=True)
 
     def close_combat_panel(self) -> None:
         self._from_thread(self._close_combat_panel)

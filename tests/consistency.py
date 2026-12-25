@@ -16,8 +16,8 @@ from game.memory import (
     _fallback_story_output, _worker_response_format, compact_candidate,
 )
 from game.schema import (
-    ArmorItem, EnemyDescriptor, EntityProposal, FactProposal,
-    MAX_COMBAT_STAT, NarratorMemoryProposals,
+    ArmorItem, EnemyDescriptor, EntityProposal, FactProposal, FactRule, RuleEffect,
+    NarratorMemoryProposals,
     HookProposal, MemoryRequest, NPCUpdate, RelationProposal, StateChanges, TrinketItem, WeaponItem,
 )
 from game.session import GameSession
@@ -42,31 +42,23 @@ class NumericSafetyTests(unittest.TestCase):
                 StateChanges(set_time_of_day=value)
 
     def test_invalid_numbers_are_rejected(self):
-        enemy = dict(enemy_type="guard", difficulty="easy", count=1,
-                     hp=20, armor=0, damage_range=6)
-        for value in (-1, 0, MAX_COMBAT_STAT + 1, float("inf"), float("nan")):
-            with self.subTest(weapon_damage=value), self.assertRaises(ValidationError):
-                WeaponItem(name="gun", damage_range=value)
-        for value in (-1, MAX_COMBAT_STAT + 1, float("inf"), float("nan")):
-            with self.subTest(armor=value), self.assertRaises(ValidationError):
-                ArmorItem(name="vest", armor_value=value)
-        for field in ("hp", "damage_range", "armor", "count"):
-            bad = [-1, float("inf"), float("nan")]
-            if field != "count":
-                bad.append(MAX_COMBAT_STAT + 1)
-            if field != "armor":
-                bad.append(0)
-            for value in bad:
-                with self.subTest(field=field, value=value), self.assertRaises(ValidationError):
-                    EnemyDescriptor(**(enemy | {field: value}))
+        enemy = dict(enemy_type="guard", difficulty="easy", count=1)
+        for value in (10, "legendary"):
+            with self.subTest(weapon_grade=value), self.assertRaises(ValidationError):
+                WeaponItem(name="gun", grade=value)
+            with self.subTest(armor_grade=value), self.assertRaises(ValidationError):
+                ArmorItem(name="vest", grade=value)
+        for field, value in (("count", 0), ("count", -1), ("count", float("nan")),
+                             ("difficulty", "epic"), ("traits", ["huge"])):
+            with self.subTest(field=field, value=value), self.assertRaises(ValidationError):
+                EnemyDescriptor(**(enemy | {field: value}))
         with self.assertRaises(ValidationError):
             StateChanges(advance_days=-1)
 
     def test_valid_boundaries_and_negative_deltas_still_work(self):
-        WeaponItem(name="gun", damage_range=MAX_COMBAT_STAT)
-        ArmorItem(name="unarmored", armor_value=0)
-        EnemyDescriptor(enemy_type="guard", difficulty="easy",
-                        count=50, hp=1, armor=0, damage_range=1)
+        WeaponItem(name="gun", grade="superior")
+        ArmorItem(name="unarmored", grade="none")
+        EnemyDescriptor(enemy_type="guard", difficulty="easy", count=50)
         state = EngineState(PlayerCharacter("Ada", "", ""), hp=50, coin=100)
         state.apply_state_changes(StateChanges(hp_delta=-10, coin_delta=-25))
         self.assertEqual((state.hp, state.coin), (40, 75))
@@ -79,7 +71,7 @@ class NumericSafetyTests(unittest.TestCase):
             "from both the player and the npcs.")
         size = packet.estimate_tokens(campaign_system_prompt(load_system_prompt(), player))
         size += packet.estimate_tokens(_RESPONSE_SCHEMA_TEXT)
-        self.assertLessEqual(size, packet.SYSTEM_BUDGET)
+        self.assertLessEqual(size, 16_000)  # paid for on every call
 
 
 class NPCPlacementTests(unittest.TestCase):
@@ -305,8 +297,9 @@ class EndedFactLookupTests(unittest.TestCase):
             self.commit(self.facts(ids["new:map"], f"Margin note {self.turn}.") if older_facts else None)
         self.commit(NarratorMemoryProposals(facts=[FactProposal(
             subject_ref=ids[subject], text=self.HOLD, visibility=visibility, due_day=1,
-            due_time="09:00", expires_at_deadline=True,
-            end_on_acquisition_ref=ids["new:map"] if subject == "new:sal" else None)]))
+            due_time="09:00", consequences=[FactRule(when="deadline", then=[RuleEffect(kind="end_fact", ref="self")])]
+            + ([FactRule(when="acquired", ref=ids["new:map"], then=[RuleEffect(kind="end_fact", ref="self")])]
+               if subject == "new:sal" else []))]))
         self.commit()
         self.assertEqual(self.commit(time_of_day=9), 7)
         return ids["new:map"]
