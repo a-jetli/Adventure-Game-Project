@@ -1,63 +1,75 @@
-from dataclasses import dataclass, field
+import re
+from dataclasses import asdict, dataclass, field, fields
 
 from game.identity import normalize_alias
 from game.regions import enter_place
 
-
-# How many combat rounds a consumable buff lasts when applied.
-DEFAULT_BUFF_ROUNDS = 3
 DEFAULT_SETTING = "medieval fantasy"
 DEFAULT_TONE = "plain, grounded, and human"
-
-# Reverse directions, used to record the return edge in the location graph.
-OPPOSITE_DIRECTION = {
-    "north": "south", "south": "north", "east": "west", "west": "east",
-    "northeast": "southwest", "southwest": "northeast",
-    "northwest": "southeast", "southeast": "northwest",
-    "up": "down", "down": "up", "in": "out", "out": "in",
-    "inside": "outside", "outside": "inside", "left": "right", "right": "left",
+OPPOSITE = {
+    "north": "south", "east": "west", "northeast": "southwest", "northwest": "southeast",
+    "up": "down", "in": "out", "inside": "outside", "left": "right",
 }
+OPPOSITE |= {back: there for there, back in OPPOSITE.items()}
+
+WEAPON_VALUES = {"improvised": 6, "basic": 10, "fine": 14, "superior": 18}
+ARMOR_VALUES = {"none": 0, "light": 2, "medium": 5, "heavy": 8}
+BUFF_ROUNDS = 3
+DEBUFFS = ("dot", "stun", "weaken")
+
+ACTION_HOURS = {"none": 0.0, "short": 0.25, "medium": 1.0, "long": 4.0}
+HOURS = ((5, "early morning"), (8, "morning"), (12, "midday"), (14, "afternoon"),
+         (18, "evening"), (21, "night"), (0, "deep night"))
+SEASONS = (("spring", 92), ("summer", 91), ("autumn", 91), ("winter", 91))
+YEAR_DAYS = 365
+
+QUESTS_PER_SKILL = 2
+DAYS_TO_RECOVER = 4
+DAYS_PER_VITALITY = 7
+VITALITY = 5
+ADVANCEMENT_WAITS_TURNS = 5
+MAX_CAPABILITY_LEVEL = 5
+LEVEL_COOLDOWN_TURNS = 12
+MAX_OPEN_RUMORS = 12
+KEEP_SETTLED_RUMORS = 10
+MAX_CONDITIONS = 4
+CONDITION_TOLL = 5
+INJURY_DAYS = {"beating": 2, "lethal": 7}
+MAX_TIES = 6
+FORGET_FOCUS_TURNS = 2
+
+
+def _grade(value: int, values: dict[str, int]) -> str:
+    return next((grade for grade, top in values.items() if value <= top), list(values)[-1])
+
+
+def _same(left: str, right: str) -> bool:
+    return normalize_alias(left) == normalize_alias(right)
 
 
 @dataclass
 class StatusEffect:
-    """Something riding on a combatant for a few rounds, good or bad. The engine only
-    understands `kind` (the mechanic); `label` is the word the fiction chose for it, so
-    the same mechanic reads as "burning", "bleeding", "static-locked" or "concussed"
-    depending on the world. Model names it, engine runs it.
-
-    Kinds the engine knows how to run:
-      damage  - +amount to damage dealt   (a buff; consumables make these)
-      armor   - +amount to armor          (a buff)
-      dot     - lose `amount` HP at the end of each round
-      stun    - skips its action entirely
-      weaken  - deals `amount` less damage
-    """
     kind: str
     amount: int
     rounds_left: int
-    label: str = ""      # the fiction's word for it; "" falls back to the kind
+    label: str = ""
 
     @property
     def name(self) -> str:
         return self.label or self.kind
 
 
-# Effects the engine can actually run. Anything else is refused rather than silently
-# carried around doing nothing.
-EFFECT_KINDS = ("damage", "armor", "dot", "stun", "weaken")
-# Debuffs read on an enemy roster; buffs are shown on the player's own line.
-DEBUFF_KINDS = ("dot", "stun", "weaken")
+def effect_total(owner, kind: str) -> int:
+    return sum(effect.amount for effect in owner.effects if effect.kind == kind)
 
 
-# The narrator grades gear in words; saves keep the number each grade stands for. Each
-# number is also the top of the band an old save's free-form number falls into.
-WEAPON_VALUES = {"improvised": 6, "basic": 10, "fine": 14, "superior": 18}
-ARMOR_VALUES = {"none": 0, "light": 2, "medium": 5, "heavy": 8}
-
-
-def _grade(value: int, values: dict[str, int]) -> str:
-    return next((g for g, top in values.items() if value <= top), list(values)[-1])
+def tick_effects(owner) -> int:
+    bleed = effect_total(owner, "dot")
+    owner.hp = max(0, owner.hp - bleed)
+    for effect in owner.effects:
+        effect.rounds_left -= 1
+    owner.effects = [effect for effect in owner.effects if effect.rounds_left > 0]
+    return bleed
 
 
 @dataclass
@@ -101,7 +113,7 @@ class ConsumableData:
 class TrinketData:
     name: str
     description: str = ""
-    text: str = ""  # written body, for documents; "" = an ordinary trinket
+    text: str = ""
 
 
 @dataclass
@@ -115,12 +127,6 @@ class QuestData:
 
 @dataclass
 class NPCRecord:
-    """A durable, structured record of a single NPC. The id is the stable
-    identity (a slug); everything else can change over time. description, voice,
-    and temperament anchor consistency; narrative facts live in campaign memory; location
-    is the engine's last knowledge of where they are (or said they'd be).
-    temperament is what they inherently are; disposition is how they take to the
-    player."""
     id: str
     name: str
     role: str = ""
@@ -129,139 +135,62 @@ class NPCRecord:
     description: str = ""
     voice: str = ""
     temperament: str = ""
-    # Relations to OTHER registered people, recorded from play only (both ends
-    # must already exist - no webs invented wholesale). One-directional on
-    # purpose: A owing B is not B owing A; retrieval shows both directions.
-    # Each tie: {"other_id": str, "word": str, "note": str}.
     ties: list[dict] = field(default_factory=list)
     last_seen_turn: int = 0
     aliases: list[str] = field(default_factory=list)
-    # The looks the player has already read about. Resending them every turn makes
-    # the narrator repeat them.
     shown_description: str = ""
 
     @property
     def label(self) -> str:
-        """A human-readable handle: the real name if known, else the id with its
-        hyphens spaced out — so a still-unnamed NPC shows 'ledger keeper apron
-        man', never the raw 'ledger-keeper-apron-man' slug."""
         return self.name or self.id.replace("-", " ")
 
-
-def _clean_npc_name(name: str | None, npc_id: str) -> str:
-    """A real display name, or "" when the model handed back the id slug instead
-    of a name (a recurring small-model slip). A genuine name carries a capital or
-    a space; an id slug is lowercase-and-hyphenated, or just the id verbatim."""
-    n = (name or "").strip()
-    if not n or n == npc_id:
-        return ""
-    if n == n.lower() and "-" in n:
-        return ""
-    return n
-
-
+    @property
+    def names(self) -> set[str]:
+        return {normalize_alias(name) for name in (self.name, *self.aliases)} - {""}
 
 
 @dataclass
 class Advancement:
-    """One permanent thing the player earned by playing. Not an XP grind — the engine
-    grants these at milestones it can COUNT (quests finished, days survived, defeats
-    lived through), and the narrator names them from what the player has actually been
-    doing. Kinds:
-      skill      — something they got better at ("Steady hands")
-      reputation — how the world knows them ("Known in the Ashfall quarter")
-      mark       — what it cost them: a scar, a limp, a fear ("Wary of deep water")
-    They inform narration and appear on the character sheet.
-    """
-    kind: str  # "skill" | "reputation" | "mark"
+    kind: str
     name: str
     description: str = ""
-    earned_turn: int = 0
-    earned_day: int = 0
 
 
 @dataclass
 class Capability:
-    """Something the character can DO that they did not start out able to do, gated by
-    fiction and earned through the world.
-
-    Deliberately genre-agnostic: magic is not special, it is one flavour of this. The
-    same record serves netrunning and augments, clockwork tinkering, celestial
-    navigation, hotwiring a car, forging papers, field surgery, literacy, lockpicking, a
-    contact inside a faction. The engine tracks only the name, the level, and an optional
-    reserve; the narrator names it and skins it to the setting. A campaign where nothing
-    in the fiction establishes any capability simply never has one.
-
-    The split, as everywhere: the model judges the FICTION (has this been established?
-    does using it cost something?), the engine owns the NUMBERS (level, pool size).
-
-    `drains` is that fiction judgment: does using this spend something the character has
-    to rest to get back? A hedge-witch's workings do; being able to read does not. Only a
-    draining capability gets a pool, and `max_charges` is an engine formula off the
-    level, never a number the model picks.
-    """
     name: str
     level: int = 1
     description: str = ""
     drains: bool = False
     charges: int = 0
-    max_charges: int = 0
-    earned_turn: int = 0
-    earned_day: int = 0
-    last_raised_turn: int = 0  # gates how often a level can rise (engine's number)
+    last_raised_turn: int = 0
+
+    @property
+    def max_charges(self) -> int:
+        return self.level if self.drains else 0
 
 
 @dataclass
 class Rumor:
-    """Talk the player has heard and might chase - explicitly NOT truth. Born from
-    play (overheard, warned, gossiped - the narrator records it, never a table),
-    carried as heard with the teller's slant intact, and resolved only when play
-    genuinely tests it: some prove true, some false, some twisted. That fallibility
-    is the whole feature - a rumor that is always true is just a fact with steps."""
     id: str
-    text: str            # the claim, as heard
-    source: str = ""     # who or where it was heard
-    heard_turn: int = 0
-    status: str = "open"  # open | true | false
-    note: str = ""       # how it actually fell out, once resolved
-
-
-@dataclass
-class Front:
-    """Previous campaign records retained for save compatibility and recall."""
-    id: str
-    title: str
-    agenda: str = ""          # what it is moving toward if nobody stops it
-    clock: int = 0            # steps taken so far
-    signs: list[str] = field(default_factory=list)  # the visible trace, one per step
-    created_turn: int = 0
-    last_advanced_turn: int = 0
-    resolved: bool = False
+    text: str
+    source: str = ""
+    status: str = "open"
+    note: str = ""
+    region: str = ""
 
 
 @dataclass
 class Condition:
-    """Something lasting the fiction has hung on the character that is not gear,
-    not a learned capability, and not permanent (permanent is an Advancement): a
-    blessing with one use in it, a curse, a fever, a debt-mark, a brand until
-    cleansed. Genre-agnostic by the usual split: the model names it and says what
-    it means (`description` is prose the narrator reads back every turn); the
-    engine owns its lifecycle and the only number involved - a `saps` condition
-    takes a fixed toll off max HP while it rides, restored when it ends.
-
-    `single_use` = it is spent by using it once (the blessing that opens one
-    door); the model reports the spending via StateChanges.condition_ended and
-    the engine clears it. Conditions never travel between campaigns - they are
-    current-state, not identity."""
     name: str
     description: str = ""
     single_use: bool = False
     saps: bool = False
-    earned_turn: int = 0
-    earned_day: int = 0
-    heals_day: int | None = None  # an injury: the engine ends it on this day
+    heals_day: int | None = None
 
-
+    @property
+    def tags(self) -> str:
+        return ", ".join(tag for tag, on in (("one use", self.single_use), ("saps", self.saps)) if on)
 
 
 @dataclass
@@ -270,7 +199,24 @@ class PlayerCharacter:
     background: str
     tone: str
     setting: str = ""
-    notes: str = ""  # Campaign preferences, not established world facts.
+    notes: str = ""
+
+
+def _named(items, name: str):
+    return next((item for item in items if _same(item.name, name or "")), None)
+
+
+def _without(items, names) -> list:
+    left = [*items]
+    for name in names:
+        if item := _named(left, name):
+            left.remove(item)
+    return left
+
+
+def _real_name(name: str | None, npc_id: str) -> str:
+    name = (name or "").strip()
+    return "" if name == npc_id or name == name.lower() and "-" in name else name
 
 
 @dataclass
@@ -278,11 +224,8 @@ class EngineState:
     player: PlayerCharacter
     location: str = "unknown"
     time_of_day: float = 8.0
-    day: int = 1  # in-world calendar day; advances when the clock wraps midnight
-    weather: str = ""  # last weather the narrator established; "" = not established
-    # The purse, in the world's own currency; engine is the authority. None means
-    # "not tracked yet" (a pre-money save, or a hand-written character sheet with
-    # no Purse line) — the prompt then asks the model to establish it once.
+    day: int = 1
+    weather: str = ""
     coin: int | None = None
     hp: int = 100
     max_hp: int = 100
@@ -293,748 +236,369 @@ class EngineState:
     equipped_weapon: WeaponData = field(default_factory=lambda: WeaponData("fists", 6))
     equipped_armor: ArmorData = field(default_factory=lambda: ArmorData("none", 0))
     quests: list[QuestData] = field(default_factory=list)
-    # Permanent things earned by playing (see Advancement). Append-only.
     advancements: list[Advancement] = field(default_factory=list)
-    # When the engine decides something was earned it records WHY here and the next
-    # turn asks the narrator to name it; cleared once named. "deed" | "wound" | None.
     pending_advancement: str | None = None
-    pending_advancement_turn: int = 0   # so a silent model can't leave it pending forever
-    advance_marker_quests: int = 0      # completed-quest count at the last skill grant
-    advance_marker_day: int = 1         # day at the last vitality grant
-    # Things the character learned to DO (see Capability). Levels raise in place.
+    pending_advancement_turn: int = 0
+    advance_marker_quests: int = 0
+    advance_marker_day: int = 1
     capabilities: list[Capability] = field(default_factory=list)
-    charge_marker_day: int = 1          # day the reserves were last topped up
-    # Lasting-but-not-permanent things riding on the character (see Condition).
+    charge_marker_day: int = 1
     conditions: list[Condition] = field(default_factory=list)
-    # A fight still being played: the turn that started it and its last saved round,
-    # so a closed or crashed game resumes it (see driver._play_fight).
     fight: dict | None = None
-    # The world's slow weather (see Front). Front proposals are currently deferred;
-    # signs will surface through ordinary world facts if reintroduced. Resolved fronts stay in
-    # the list as history (they're few - the cap keeps it so).
-    fronts: list[Front] = field(default_factory=list)
-    # Talk heard and maybe chased (see Rumor). Open ones ride retrieval; resolved
-    # history is trimmed.
     rumors: list[Rumor] = field(default_factory=list)
     effects: list[StatusEffect] = field(default_factory=list)
     visited_locations: list[str] = field(default_factory=list)
     npcs: dict[str, NPCRecord] = field(default_factory=dict)
     location_types: dict[str, str] = field(default_factory=dict)
     location_graph: dict[str, dict[str, str]] = field(default_factory=dict)
-    location_descriptions: dict[str, str] = field(default_factory=dict)  # place -> short gist
-    # Region seeds (see game/regions.py): name -> seed in the order drawn, and place -> name.
+    location_descriptions: dict[str, str] = field(default_factory=dict)
     world_seed: int = 0
     regions: dict[str, dict] = field(default_factory=dict)
     place_region: dict[str, str] = field(default_factory=dict)
     session_turn: int = 0
-    # When True this is a "logged save": the driver appends a full per-turn trace to
-    # data/diagnostics/traces/<slot>.md. A debug aid, off by default,
-    # toggled in-game with /log; persisted so reopening the save resumes logging. Never
-    # affects gameplay or the prompt.
-    logging_on: bool = False
-    # ── the turning year ──
-    # The engine owns the calendar outright: season derives from the day counter,
-    # and the model is never allowed to advance it (the TIME line it reads every
-    # turn carries the season, so narrative weather/provisions track it instead).
-    # Each campaign starts at a random point in the year (set at new game), so not
-    # every story opens in spring. 0 on old saves = they simply started at spring.
     season_offset: int = 0
-    active_npc: str | None = None  # id of the NPC currently in focus
+    active_npc: str | None = None
     npc_idle_turns: int = 0
 
-    def advance_time(self, action_type: str):
-        increments = {
-            "none": 0.0,
-            "short": 0.25,
-            "medium": 1.0,
-            "long": 4.0,
-        }
-        t = self.time_of_day + increments.get(action_type, 0.0)
-        if t >= 24.0:
-            self.day += int(t // 24.0)
-        self.time_of_day = t % 24.0
-
-    # Start hour of each time-of-day band (mirror of `_time_label`'s boundaries), so the
-    # narrator can jump the clock to a named time when the player waits/rests/sleeps.
-    _LABEL_START_HOUR = {
-        "early morning": 5.0, "morning": 8.0, "midday": 12.0, "afternoon": 14.0,
-        "evening": 18.0, "night": 21.0, "deep night": 0.0,
-    }
-
-    def set_time_to_label(self, label: str):
-        """Jump forward to a time label or HH:MM. Unknown values leave it unchanged."""
-        target = self._time_target_hour(label)
-        if target is None:
-            return
-        delta = (target - self.time_of_day) % 24.0   # always move forward to next occurrence
-        t = self.time_of_day + delta
-        if t >= 24.0:
-            self.day += 1   # slept/waited through midnight
-        self.time_of_day = t % 24.0
-
-    def _time_target_hour(self, label: str | None) -> float | None:
-        value = (label or "").strip().lower()
-        if len(value) == 5 and value[2] == ":" and value[:2].isdigit() and value[3:].isdigit():
-            hour, minute = int(value[:2]), int(value[3:])
-            if hour < 24 and minute < 60:
-                return hour + minute / 60
-        return self._LABEL_START_HOUR.get(value)
-
-    def apply_state_changes(self, changes, counts_as_turn: bool = True):
-        purchase_cost = sum(p.cost for p in changes.purchases)
-        if changes.purchases and changes.coin_delta:
-            raise ValueError("purchase cost replaces coin_delta; do not charge twice")
-        if purchase_cost > (self.coin or 0):
-            raise ValueError("insufficient funds for purchase")
-        moved_from: str | None = None
-        if changes.location:
-            prev_location = self.location
-            enter_place(self, changes.location, changes.region)
-            self.location = changes.location
-            if normalize_alias(prev_location) != normalize_alias(changes.location):
-                moved_from = normalize_alias(prev_location)
-            self.active_npc = None
-            self.npc_idle_turns = 0
-            if changes.location not in self.visited_locations:
-                self.visited_locations.append(changes.location)
-            if changes.location_type:
-                self.location_types[changes.location] = changes.location_type
-            # Record the path travelled so geography stays consistent on return.
-            if (changes.from_direction and prev_location
-                    and prev_location not in ("", "unknown")
-                    and prev_location != changes.location):
-                d = changes.from_direction.strip().lower()
-                self.location_graph.setdefault(prev_location, {})[d] = changes.location
-                opp = OPPOSITE_DIRECTION.get(d)
-                if opp:
-                    self.location_graph.setdefault(changes.location, {})[opp] = prev_location
-
-        # A short gist of the current place — set on arrival, updatable later if
-        # the place materially changes. Powers the location detail (hover tooltip
-        # in pygame, Inspect card in Textual).
-        if changes.location_summary and self.location and self.location != "unknown":
+    def apply_state_changes(self, changes, counts_as_turn: bool = True) -> None:
+        if changes.inventory.receives and changes.coin_delta < 0 and (self.coin or 0) + changes.coin_delta < 0:
+            raise ValueError("not enough money for that purchase")
+        left = self._move(changes) if changes.location else None
+        if changes.location_summary and self.location != "unknown":
             self.location_descriptions[self.location] = changes.location_summary.strip()
+        self._update_inventory(changes.inventory)
+        turn = self.session_turn + counts_as_turn
+        present = [self._update_person(update, turn, left) for update in changes.npcs]
+        self._update_focus([npc_id for npc_id in present if npc_id])
 
-        # inventory updates
-        inv = changes.inventory
-        if changes.purchases:
-            inv = inv.model_copy(update={
-                n: getattr(inv, n) + [item for p in changes.purchases for item in getattr(p.inventory, n)]
-                for n in type(inv).model_fields
-            })
-        for w in inv.weapons_add:
-            weapon = WeaponData(name=w.name, damage_range=WEAPON_VALUES[w.grade],
-                                description=w.description)
+        self.hp = max(0, min(self.max_hp, self.hp + changes.hp_delta))
+        if changes.coin_delta:
+            self.coin = max(0, (self.coin or 0) + changes.coin_delta)
+        if changes.weather:
+            self.weather = changes.weather.strip()
+        elif changes.set_time_of_day or changes.action_type == "long" or changes.advance_days:
+            self.weather = ""
+
+        self._update_quests(changes)
+        if changes.advancement and self.pending_advancement:
+            self.add_advancement(changes.advancement)
+        if changes.capability:
+            self.grant_capability(changes.capability)
+        if changes.rumor_heard:
+            self._hear_rumor(changes.rumor_heard)
+        if changes.rumor_resolved:
+            self._settle_rumor(changes.rumor_resolved)
+        if changes.condition:
+            grant = changes.condition
+            self.add_condition(grant.name, grant.description, grant.single_use, grant.saps)
+        if changes.condition_ended:
+            self.end_condition(changes.condition_ended)
+        if changes.capability_used:
+            self.spend_charge(changes.capability_used)
+        if counts_as_turn:
+            self._pass_time(changes)
+            self.session_turn += 1
+            self._check_milestones()
+
+    def _known_spelling(self, place: str) -> str:
+        known = (*self.visited_locations, *self.location_graph, *self.location_descriptions)
+        return next((name for name in known if _same(name, place)), place.strip())
+
+    def _move(self, changes) -> str:
+        left, here = self.location, self._known_spelling(changes.location)
+        enter_place(self, here, changes.region)
+        self.location, self.active_npc, self.npc_idle_turns = here, None, 0
+        if here not in self.visited_locations:
+            self.visited_locations.append(here)
+        if changes.location_type:
+            self.location_types[here] = changes.location_type
+        way = (changes.direction_travelled or "").strip().lower()
+        ways_on, ways_back = (self.location_graph.get(place, {}) for place in (left, here))
+        if way and left not in ("", "unknown", here) and here not in ways_on.values() and left not in ways_back.values():
+            self.location_graph.setdefault(left, {})[way] = here
+            self.location_graph.setdefault(here, {}).setdefault(OPPOSITE.get(way, way), left)
+        return left
+
+    def _update_inventory(self, change) -> None:
+        for item in change.weapons_add:
+            weapon = WeaponData(item.name, WEAPON_VALUES[item.grade], item.description)
             self.weapons.append(weapon)
-            # auto-equip if better than current
             if weapon.damage_range > self.equipped_weapon.damage_range:
                 self.equipped_weapon = weapon
-        self.weapons = [w for w in self.weapons if w.name not in inv.weapons_remove]
-
-        for a in inv.armor_add:
-            armor = ArmorData(name=a.name, armor_value=ARMOR_VALUES[a.grade],
-                              description=a.description)
+        for item in change.armor_add:
+            armor = ArmorData(item.name, ARMOR_VALUES[item.grade], item.description)
             self.armor.append(armor)
             if armor.armor_value > self.equipped_armor.armor_value:
                 self.equipped_armor = armor
-        self.armor = [a for a in self.armor if a.name not in inv.armor_remove]
+        self.consumables += [ConsumableData(item.name, item.effect, item.description)
+                             for item in change.consumables_add]
+        self.weapons = _without(self.weapons, change.weapons_remove)
+        self.armor = _without(self.armor, change.armor_remove)
+        self.consumables = _without(self.consumables, change.consumables_remove)
+        self.trinkets = [item for item in _without(self.trinkets, change.trinkets_remove)
+                         if not _named(change.trinkets_add, item.name)] + [
+            TrinketData(item.name, item.description, item.text) for item in change.trinkets_add]
+        if any(_same(self.equipped_weapon.name, name) for name in change.weapons_remove):
+            self.equipped_weapon = max(self.weapons, key=lambda item: (item == self.equipped_weapon, item.damage_range),
+                                       default=WeaponData("fists", 6))
+        if any(_same(self.equipped_armor.name, name) for name in change.armor_remove):
+            self.equipped_armor = max(self.armor, key=lambda item: (item == self.equipped_armor, item.armor_value),
+                                      default=ArmorData("none", 0))
 
-        for c in inv.consumables_add:
-            self.consumables.append(ConsumableData(name=c.name, effect=c.effect, description=c.description))
-        self.consumables = [c for c in self.consumables if c.name not in inv.consumables_remove]
+    def _update_person(self, update, turn: int, left: str | None) -> str | None:
+        name = _real_name(update.name, update.id)
+        person = self.npcs.get(update.id) or self._find_person(name, update.id)
+        if person is None:
+            person = self.npcs[update.id] = NPCRecord(update.id, name)
+        elif name and normalize_alias(name) not in {normalize_alias(alias) for alias in person.aliases}:
+            person.name = name
+        for alias in update.aliases:
+            if not any(normalize_alias(alias) in other.names for other in self.npcs.values()):
+                person.aliases.append(alias.strip())
+        if update.location is not None:
+            person.location = self._known_spelling(update.location)
+        elif update.present and self.location != "unknown" and (
+                normalize_alias(person.location or "") in ("", "unknown")
+                or left is not None and _same(person.location, left)):
+            person.location = self.location
+        person.role = update.role or person.role
+        person.voice = update.voice or person.voice
+        person.temperament = (update.temperament or "").strip() or person.temperament
+        person.disposition += update.disposition_delta
+        if update.description:
+            person.description = person.shown_description = update.description
+        self._add_tie(person, update)
+        if not update.present:
+            return None
+        person.last_seen_turn = turn
+        return person.id
 
-        # Removal and addition of the same name replaces an item, such as an edited
-        # notebook. Remove the old version first, not the newly written one.
-        replaced = set(inv.trinkets_remove) | {t.name for t in inv.trinkets_add}
-        self.trinkets = [t for t in self.trinkets if t.name not in replaced]
-        for t in inv.trinkets_add:
-            self.trinkets.append(TrinketData(name=t.name, description=t.description,
-                                             text=getattr(t, "text", "") or ""))
+    def _find_person(self, name: str, npc_id: str) -> NPCRecord | None:
+        wanted = {normalize_alias(name)} if name else {
+            normalize_alias(npc_id), normalize_alias(npc_id.replace("-", " "))}
+        matches = [person for person in self.npcs.values() if wanted & person.names]
+        return max(matches, key=lambda person: (person.id == self.active_npc, person.last_seen_turn), default=None)
 
-        # Add or update each NPC. The model refers to an NPC by a fixed id; we look
-        # that id up (creating the record if it's new), fill in any fields it sent,
-        # and stamp last_seen_turn only for physically present encounters.
-        turn_number = self.session_turn + (1 if counts_as_turn else 0)
-        present_npcs: list[str] = []
-        for upd in changes.npcs:
-            clean_name = _clean_npc_name(upd.name, upd.id)
-            rec = self.npcs.get(upd.id)
-            if rec is None:
-                lookup_keys = (
-                    {normalize_alias(clean_name)}
-                    if clean_name
-                    else {k for k in (normalize_alias(upd.id), normalize_alias(upd.id.replace("-", " "))) if k}
-                )
-                if lookup_keys:
-                    matching = [
-                        npc for npc in self.npcs.values()
-                        if lookup_keys & {
-                            k for k in (normalize_alias(npc.name), *(normalize_alias(a) for a in npc.aliases))
-                            if k
-                        }
-                    ]
-                    if len(matching) > 1:
-                        raise ValueError("NPC name is ambiguous; reuse its existing ID")
-                    if matching:
-                        rec = matching[0]
-            if rec is None:
-                rec = NPCRecord(id=upd.id, name=clean_name)
-                self.npcs[upd.id] = rec
-            if clean_name and normalize_alias(clean_name) not in {normalize_alias(a) for a in rec.aliases}:
-                rec.name = clean_name
-            for alias in upd.aliases:
-                if any(npc.id != rec.id and normalize_alias(alias) in
-                       {normalize_alias(npc.name), *(normalize_alias(a) for a in npc.aliases)}
-                       for npc in self.npcs.values()):
-                    raise ValueError("nickname already identifies another person")
-                if normalize_alias(alias) not in {normalize_alias(rec.name), *(normalize_alias(a) for a in rec.aliases)}:
-                    rec.aliases.append(alias.strip())
-            if upd.role:
-                rec.role = upd.role
-            if upd.location is not None:
-                rec.location = upd.location
-            elif upd.present and normalize_alias(self.location) not in ("", "unknown") and (
-                normalize_alias(rec.location or "") in ("", "unknown")
-                or (moved_from is not None and normalize_alias(rec.location or "") == moved_from)
-            ):
-                rec.location = self.location
-            if upd.description:
-                # The narrator writes this on the turn it describes them.
-                rec.description = rec.shown_description = upd.description
-            if upd.voice:
-                rec.voice = upd.voice
-            if upd.temperament:
-                rec.temperament = upd.temperament.strip()
-            if upd.disposition_delta:
-                rec.disposition += upd.disposition_delta
-            # A tie between two KNOWN people. Both ends must already exist (the
-            # emergent rule: relations are recorded from play, never asserted
-            # into a web), no self-ties, and the same pair+word updates in place.
-            tie_to = (upd.tie_to or "").strip()
-            tie_word = (upd.tie_word or "").strip().lower()
-            if (tie_to and tie_word and tie_to != rec.id and tie_to in self.npcs
-                    and len(rec.ties) < 6):
-                existing_tie = next((t for t in rec.ties
-                                     if t["other_id"] == tie_to and t["word"] == tie_word),
-                                    None)
-                note = (upd.tie_note or "").strip()
-                if existing_tie is None:
-                    rec.ties.append({"other_id": tie_to, "word": tie_word, "note": note})
-                elif note:
-                    existing_tie["note"] = note
-            if upd.present:
-                rec.last_seen_turn = turn_number
-                present_npcs.append(rec.id)
+    def _add_tie(self, person: NPCRecord, update) -> None:
+        other_id, word = (update.tie_to or "").strip(), (update.tie_word or "").strip().lower()
+        note = (update.tie_note or "").strip()
+        if not word or other_id == person.id or other_id not in self.npcs:
+            return
+        tie = next((tie for tie in person.ties if tie["other_id"] == other_id and tie["word"] == word), None)
+        if tie:
+            tie["note"] = note or tie["note"]
+        elif len(person.ties) < MAX_TIES:
+            person.ties.append({"other_id": other_id, "word": word, "note": note})
 
-
-
-        if changes.hp_delta:
-            self.hp = max(0, min(self.max_hp, self.hp + changes.hp_delta))
-
-        if changes.coin_delta or purchase_cost:
-            self.coin = max(0, (self.coin or 0) + changes.coin_delta - purchase_cost)
-
-        if changes.weather:
-            self.weather = changes.weather.strip()
-        elif changes.set_time_of_day or changes.action_type == "long" or changes.advance_days > 0:
-            # A big time jump moves the sky on. If the model didn't set fresh
-            # weather across it, forget the old value so the World card can't
-            # contradict the prose; the narrator re-establishes it when it matters.
-            self.weather = ""
-
-        if changes.quest_added:
-            q = changes.quest_added
-            if not any(existing.id == q.id for existing in self.quests):
-                self.quests.append(QuestData(
-                    id=q.id, title=q.title, description=q.description,
-                    status=q.status, stages=list(q.stages),
-                ))
-
-        if changes.quest_updated:
-            upd = changes.quest_updated
-            for q in self.quests:
-                if q.id == upd.id:
-                    if upd.stage:
-                        q.stages.append(upd.stage)
-                    if upd.status is not None:
-                        q.status = upd.status
-                    break
-
-        # The narrator naming something the engine already decided was earned.
-        if changes.advancement is not None:
-            adv = changes.advancement
-            self.add_advancement(adv.kind, adv.name, adv.description)
-
-        # Something the fiction taught them. Unlike an advancement the engine can't
-        # count its way to this one (no counter can see a week with a teacher), so the
-        # model proposes it and the prompt carries the gate; the engine still owns every
-        # number, and one field means at most one grant per turn.
-        if changes.capability is not None:
-            cap = changes.capability
-            self.grant_capability(cap.name, cap.description, cap.drains)
-
-        # Rumors: talk recorded when heard, closed only when play tests it.
-        if changes.rumor_heard is not None:
-            self.add_rumor(changes.rumor_heard.id, changes.rumor_heard.text,
-                           changes.rumor_heard.source)
-        if changes.rumor_resolved is not None:
-            self.resolve_rumor(changes.rumor_resolved.id, changes.rumor_resolved.verdict,
-                               changes.rumor_resolved.note)
-
-        # Conditions: the fiction hanging something lasting on the character, or
-        # resolving it. Model judges the story; engine owns lifecycle and the toll.
-        if changes.condition is not None:
-            self.add_condition(changes.condition.name, changes.condition.description,
-                               changes.condition.single_use, changes.condition.saps)
-        if changes.condition_ended:
-            self.end_condition(changes.condition_ended)
-
-        # Using a capability OUTSIDE a fight. There's no adjudicator here and there
-        # doesn't need to be: the narrator already decided what burning the sleeping
-        # camp did. The engine only does the bookkeeping, or the reserve would never
-        # empty except in combat and a caster could work all day for free.
-        if changes.capability_used:
-            self.spend_charge(changes.capability_used)
-
-        # Whole days elapsed on a long wait/rest/journey. Without this the day counter
-        # could only ever tick one midnight per turn, so "wait 455 hours" left the engine
-        # on day 2 while the prose already said day 21. advance_days is authoritative and
-        # exact — it already covers the whole days, so set_time_of_day here only positions
-        # the clock (no extra midnight wrap to double-count a day).
-        if counts_as_turn:
-            if changes.advance_days > 0:
-                self.day += changes.advance_days
-                target = self._time_target_hour(changes.set_time_of_day)
-                if target is not None:
-                    self.time_of_day = target
-            elif getattr(changes, "set_time_of_day", None):
-                self.set_time_to_label(changes.set_time_of_day)
-            else:
-                self.advance_time(changes.action_type)
-            self.session_turn += 1
-
-        if present_npcs:
-            self.active_npc = present_npcs[-1]
-            self.npc_idle_turns = 0
+    def _update_focus(self, present: list[str]) -> None:
+        if present:
+            self.active_npc, self.npc_idle_turns = present[-1], 0
         elif self.active_npc:
             self.npc_idle_turns += 1
-            if self.npc_idle_turns >= 2:
-                self.active_npc = None
-                self.npc_idle_turns = 0
+            if self.npc_idle_turns >= FORGET_FOCUS_TURNS:
+                self.active_npc, self.npc_idle_turns = None, 0
 
-        # Progression last: the turn's quests/days are settled by now, and a milestone
-        # tripped here gets named on the NEXT turn (see pending_advancement).
-        if counts_as_turn:
-            self.check_milestones()
-            if (self.pending_advancement
-                    and self.session_turn - self.pending_advancement_turn > 5):
-                self.pending_advancement = None
+    def _update_quests(self, changes) -> None:
+        added, updated = changes.quest_added, changes.quest_updated
+        if added and not any(quest.id == added.id for quest in self.quests):
+            self.quests.append(QuestData(**added.model_dump()))
+        quest = updated and next((quest for quest in self.quests if quest.id == updated.id), None)
+        if quest:
+            if updated.stage:
+                quest.stages.append(updated.stage)
+            quest.status = updated.status or quest.status
 
-    # ── consumable effects / buffs ─────────────────────────────────────────────
+    def _pass_time(self, changes) -> None:
+        began = self.day
+        self._move_clock(changes)
+        self.hp = min(self.max_hp, self.hp + (self.day - began) * self.max_hp // DAYS_TO_RECOVER)
 
-    @property
-    def damage_buff(self) -> int:
-        return sum(b.amount for b in self.effects if b.kind == "damage")
+    def _move_clock(self, changes) -> None:
+        target = self._hour_named(changes.set_time_of_day)
+        if changes.advance_days:
+            self.day += changes.advance_days
+            self.time_of_day = self.time_of_day if target is None else target
+            return
+        passed = ACTION_HOURS[changes.action_type] if changes.set_time_of_day is None else (
+            0 if target is None else (target - self.time_of_day) % 24)
+        self.day += int((self.time_of_day + passed) // 24)
+        self.time_of_day = (self.time_of_day + passed) % 24
 
-    @property
-    def armor_buff(self) -> int:
-        return sum(b.amount for b in self.effects if b.kind == "armor")
+    @staticmethod
+    def _hour_named(label: str | None) -> float | None:
+        if label and ":" in label:
+            hour, minute = label.split(":")
+            return int(hour) + int(minute) / 60
+        return next((float(hour) for hour, name in HOURS if name == label), None)
 
-    def buff_label(self, kind: str) -> str:
-        """Compact inline tag for a stat's active buffs, e.g. ' [+3, 2 rounds]'.
-        Empty string when no buff of that kind is active."""
-        relevant = [b for b in self.effects if b.kind == kind]
-        if not relevant:
-            return ""
-        total = sum(b.amount for b in relevant)
-        rounds = max(b.rounds_left for b in relevant)
-        unit = "round" if rounds == 1 else "rounds"
-        return f" [+{total}, {rounds} {unit}]"
+    def _check_milestones(self) -> None:
+        finished = sum(quest.status == "completed" for quest in self.quests)
+        if finished >= self.advance_marker_quests + QUESTS_PER_SKILL:
+            self.advance_marker_quests = finished
+            self.request_advancement("deed")
+        if self.day >= self.advance_marker_day + DAYS_PER_VITALITY:
+            self.advance_marker_day = self.day
+            self.max_hp += VITALITY
+            self.hp = min(self.max_hp, self.hp + VITALITY)
+        if self.day != self.charge_marker_day:
+            self.charge_marker_day = self.day
+            for capability in self.capabilities:
+                capability.charges = capability.max_charges
+        for condition in [*self.conditions]:
+            if condition.heals_day and self.day >= condition.heals_day:
+                self.end_condition(condition.name)
+        if self.session_turn - self.pending_advancement_turn > ADVANCEMENT_WAITS_TURNS:
+            self.pending_advancement = None
 
-    def apply_consumable_effect(self, item) -> str | None:
-        """Resolve a consumable's mechanical effect, mutating state. Returns a
-        result message if the effect was mechanical, or None if the effect is
-        purely narrative (caller should defer to the narrator). Does not remove
-        the item from inventory — the caller decides that."""
-        effect = item.effect or ""
+    def request_advancement(self, reason: str) -> None:
+        if not self.pending_advancement:
+            self.pending_advancement, self.pending_advancement_turn = reason, self.session_turn
 
-        def amount_after(prefix: str) -> int:
-            try:
-                return int(effect[len(prefix):])
-            except (ValueError, TypeError):
-                return 0
+    def add_advancement(self, item) -> None:
+        name = item.name.strip()
+        if not name:
+            return
+        self.pending_advancement = None
+        if not _named(self.advancements, name):
+            self.advancements.append(Advancement(item.kind, name, item.description.strip()))
 
-        if effect.startswith("heal_"):
-            before = self.hp
-            self.hp = min(self.max_hp, self.hp + amount_after("heal_"))
+    def find_capability(self, name: str) -> Capability | None:
+        return _named(self.capabilities, name)
+
+    def grant_capability(self, grant) -> None:
+        name, description = grant.name.strip(), grant.description.strip()
+        known = self.find_capability(name)
+        if known is None:
+            if name:
+                known = Capability(name, 1, description, grant.drains, last_raised_turn=self.session_turn)
+                known.charges = known.max_charges
+                self.capabilities.append(known)
+            return
+        if (known.level >= MAX_CAPABILITY_LEVEL
+                or self.session_turn - known.last_raised_turn < LEVEL_COOLDOWN_TURNS):
+            return
+        had = known.max_charges
+        known.level += 1
+        known.last_raised_turn = self.session_turn
+        known.drains = known.drains or grant.drains
+        known.description = known.description or description
+        known.charges += known.max_charges - had
+
+    def spend_charge(self, name: str) -> bool:
+        capability = self.find_capability(name)
+        if capability is None or not capability.drains or capability.charges <= 0:
+            return False
+        capability.charges -= 1
+        return True
+
+    def open_rumors(self) -> list[Rumor]:
+        return [rumor for rumor in self.rumors if rumor.status == "open"]
+
+    def local_rumors(self) -> list[Rumor]:
+        region = self.place_region.get(self.location, "")
+        names = [region, *(place for place, where in self.place_region.items() if where == region)] if region else []
+        about_here = re.compile(r"\b(" + "|".join(map(re.escape, names)) + r")\b", re.I) if names else None
+        return [rumor for rumor in self.open_rumors() if rumor.region in ("", region)
+                or about_here and about_here.search(rumor.text)]
+
+    def _hear_rumor(self, heard) -> None:
+        rumor = Rumor(heard.id.strip().lower(), heard.text.strip(), heard.source.strip(),
+                      region=self.place_region.get(self.location, ""))
+        if (rumor.id and rumor.text and len(self.local_rumors()) < MAX_OPEN_RUMORS
+                and not any(rumor.id == known.id or rumor.text == known.text for known in self.rumors)):
+            self.rumors.append(rumor)
+
+    def _settle_rumor(self, settled) -> None:
+        rumor = next((rumor for rumor in self.open_rumors() if rumor.id == settled.id.strip().lower()), None)
+        if rumor:
+            rumor.status, rumor.note = settled.verdict, settled.note.strip()
+            closed = [rumor for rumor in self.rumors if rumor.status != "open"]
+            for old in closed[:-KEEP_SETTLED_RUMORS]:
+                self.rumors.remove(old)
+
+    def find_condition(self, name: str) -> Condition | None:
+        return _named(self.conditions, name)
+
+    def add_condition(self, name: str, description: str = "", single_use: bool = False, saps: bool = False) -> None:
+        name = name.strip()
+        if not name or self.find_condition(name) or len(self.conditions) >= MAX_CONDITIONS:
+            return
+        self.conditions.append(Condition(name, description.strip(), single_use, saps))
+        if saps:
+            self.max_hp = max(1, self.max_hp - CONDITION_TOLL)
+            self.hp = max(1, min(self.hp, self.max_hp))
+
+    def end_condition(self, name: str) -> None:
+        condition = self.find_condition(name)
+        if condition:
+            self.conditions.remove(condition)
+            if condition.saps:
+                self.max_hp += CONDITION_TOLL
+                self.hp = min(self.max_hp, self.hp + CONDITION_TOLL)
+
+    def injure(self, stakes: str, name: str = "", description: str = "") -> Condition | None:
+        name = name.strip() or ("Bruised" if stakes == "beating" else "Wounded")
+        self.add_condition(name, description, saps=True)
+        injury = self.find_condition(name)
+        if injury:
+            injury.heals_day = max(injury.heals_day or 0, self.day + INJURY_DAYS[stakes])
+        return injury
+
+    def use_consumable(self, item: ConsumableData) -> str | None:
+        kind, _, amount = item.effect.rpartition("_")
+        amount = int(amount) if amount.isdigit() else 0
+        if kind == "heal":
+            before, self.hp = self.hp, min(self.max_hp, self.hp + amount)
             return f"You use {item.name}. Restored {self.hp - before} HP."
-
-        for prefix in ("harm_", "damage_"):
-            if effect.startswith(prefix):
-                before = self.hp
-                self.hp = max(0, self.hp - amount_after(prefix))
-                return f"You use {item.name}. Lost {before - self.hp} HP."
-
-        if effect.startswith("maxhp_"):
-            amount = amount_after("maxhp_")
+        if kind == "harm":
+            before, self.hp = self.hp, max(0, self.hp - amount)
+            return f"You use {item.name}. Lost {before - self.hp} HP."
+        if kind == "maxhp":
             self.max_hp += amount
             self.hp += amount
             return f"You use {item.name}. Maximum HP increased by {amount}."
-
-        if effect.startswith("buff_damage_"):
-            amount = amount_after("buff_damage_")
-            self.effects.append(StatusEffect("damage", amount, DEFAULT_BUFF_ROUNDS))
-            return f"You use {item.name}. +{amount} damage for {DEFAULT_BUFF_ROUNDS} rounds."
-
-        if effect.startswith("buff_armor_"):
-            amount = amount_after("buff_armor_")
-            self.effects.append(StatusEffect("armor", amount, DEFAULT_BUFF_ROUNDS))
-            return f"You use {item.name}. +{amount} armor for {DEFAULT_BUFF_ROUNDS} rounds."
-
+        if kind in ("buff_damage", "buff_armor"):
+            stat = kind.removeprefix("buff_")
+            self.effects.append(StatusEffect(stat, amount, BUFF_ROUNDS))
+            return f"You use {item.name}. +{amount} {stat} for {BUFF_ROUNDS} rounds."
         return None
 
-    def tick_effects(self):
-        """Age everything riding on the player by one combat round, drop what expired,
-        and return the HP lost to damage-over-time this round (0 if none)."""
-        bleed = sum(e.amount for e in self.effects if e.kind == "dot")
-        if bleed:
-            self.hp = max(0, self.hp - bleed)
-        for e in self.effects:
-            e.rounds_left -= 1
-        self.effects = [e for e in self.effects if e.rounds_left > 0]
-        return bleed
+    def effects_text(self) -> str:
+        return ", ".join(f"{e.name} ({e.rounds_left} rounds)" if e.kind in DEBUFFS
+                         else f"+{e.amount} {e.kind} ({e.rounds_left} rounds)" for e in self.effects)
 
-    @property
-    def stunned(self) -> bool:
-        return any(e.kind == "stun" for e in self.effects)
+    def people_here(self) -> list[NPCRecord]:
+        return [person for person in self.npcs.values() if person.location == self.location]
 
-    @property
-    def weakened(self) -> int:
-        return sum(e.amount for e in self.effects if e.kind == "weaken")
+    def exits(self) -> dict[str, str]:
+        return self.location_graph.get(self.location, {})
 
-    def _effects_string(self) -> str:
-        if not self.effects:
-            return "none"
-        return ", ".join(f"{e.name} ({e.rounds_left} rounds)" if e.kind in DEBUFF_KINDS
-                         else f"+{e.amount} {e.kind} ({e.rounds_left} rounds)"
-                         for e in self.effects)
+    def time_label(self) -> str:
+        return next((name for hour, name in reversed(HOURS[:-1]) if self.time_of_day >= hour), HOURS[-1][1])
 
-    def _inventory_string(self) -> str:
-        parts = []
-        if self.weapons:
-            parts.append(f"Weapons: {', '.join(w.name for w in self.weapons)}")
-        if self.armor:
-            parts.append(f"Armor: {', '.join(a.name for a in self.armor)}")
-        if self.consumables:
-            parts.append(f"Consumables: {', '.join(f'{c.name} ({c.effect})' for c in self.consumables)}")
-        if self.trinkets:
-            parts.append(f"Trinkets: {', '.join(t.name for t in self.trinkets)}")
-        return " | ".join(parts) if parts else "nothing"
+    def season_label(self) -> str:
+        day = (self.day - 1 + self.season_offset) % YEAR_DAYS
+        for name, length in SEASONS:
+            if day < length:
+                part = "early " if day < length // 4 else "late " if day >= length - length // 4 else ""
+                return part + name
+            day -= length
 
-    def npcs_at(self, location: str) -> list[NPCRecord]:
-        """NPCs the engine believes are at (or headed to) a location."""
-        return [r for r in self.npcs.values() if r.location and r.location == location]
+    def capabilities_text(self) -> str:
+        return " | ".join(f"{c.name} (level {c.level}/{MAX_CAPABILITY_LEVEL}"
+                          + (f", {c.charges}/{c.max_charges} left today)" if c.drains else ")")
+                          for c in self.capabilities) or "none established"
 
-
-    def connections_from(self, location: str) -> dict[str, str]:
-        """Known directional links out of a location ({direction: place})."""
-        return self.location_graph.get(location, {})
-
-    def _active_npc_name(self) -> str:
-        if self.active_npc and self.active_npc in self.npcs:
-            return self.npcs[self.active_npc].label
-        return "none"
-
-    def _quests_string(self) -> str:
-        active = [q for q in self.quests if q.status == "active"]
-        if not active:
-            return "none"
-        parts = []
-        for q in active:
-            s = f"[{q.id}] {q.title}: {q.description}"
-            if q.stages:
-                s += f" (progress: {q.stages[-1]})"
-            parts.append(s)
-        return " | ".join(parts)
-
-    # ── progression ────────────────────────────────────────────────────────────
-    # Cadence. Deliberately slow and small: weeks of play should show a curve you can
-    # feel, without turning into a grind or a stat build.
-    QUESTS_PER_SKILL = 2   # every 2 finished quests → a named skill or standing
-    DAYS_PER_VITALITY = 7  # every 7 days survived → tougher
-    VITALITY_BUMP = 5
-
-    def request_advancement(self, reason: str) -> None:
-        """Mark that something was earned and needs naming. First one wins until it's
-        named — we never queue these up, so a bad run can't dump five at once."""
-        if not self.pending_advancement:
-            self.pending_advancement = reason
-            self.pending_advancement_turn = self.session_turn
-
-    def check_milestones(self) -> None:
-        """Engine-side progression triggers. The engine decides WHEN (countable and
-        reliable — it can't be talked into it); the narrator decides WHAT it's called.
-        Called once per turn after state changes are applied."""
-        # Deeds → a skill or a standing, named next turn.
-        done = sum(1 for q in self.quests if q.status == "completed")
-        if done >= self.advance_marker_quests + self.QUESTS_PER_SKILL:
-            self.advance_marker_quests = done
-            self.request_advancement("deed")
-        # Endurance → vitality. Silent: it needs no name, and the `while` keeps it
-        # exact across a multi-day jump (advance_days) instead of granting just one.
-        while self.day >= self.advance_marker_day + self.DAYS_PER_VITALITY:
-            self.advance_marker_day += self.DAYS_PER_VITALITY
-            self.max_hp += self.VITALITY_BUMP
-            self.hp = min(self.max_hp, self.hp + self.VITALITY_BUMP)
-        # A turned day refills what rest restores.
-        self.refresh_charges()
-        for c in [c for c in self.conditions if c.heals_day and self.day >= c.heals_day]:
-            self.end_condition(c.name)
-
-    def add_advancement(self, kind: str, name: str, description: str = "") -> bool:
-        """Record a named advancement and clear the pending request. Ignores kinds we
-        don't know and duplicates of something already earned."""
-        kind = (kind or "").strip().lower()
-        name = (name or "").strip()
-        if kind not in ("skill", "reputation", "mark") or not name:
-            return False
-        if any(a.name.lower() == name.lower() for a in self.advancements):
-            self.pending_advancement = None
-            return False
-        self.advancements.append(Advancement(
-            kind=kind, name=name, description=(description or "").strip(),
-            earned_turn=self.session_turn, earned_day=self.day,
-        ))
-        self.pending_advancement = None
-        return True
-
-    # A capability tops out here. Small on purpose: this is a story about what you can
-    # plausibly do, not a stat build with a ceiling to grind toward.
-    MAX_CAPABILITY_LEVEL = 5
-    # A level rises at most this often. Without it, one apprenticeship arc mints
-    # level 4 in a sitting: a keen model re-sends the grant every good practice
-    # scene, and each re-send is a level. The prompt asks for restraint; this is
-    # the rule (a guardrail only in a prompt is a suggestion).
-    LEVEL_RAISE_COOLDOWN_TURNS = 12
-
-    @staticmethod
-    def _pool_for(level: int, drains: bool) -> int:
-        """How big a reserve a capability of this level gets. An ENGINE formula: the
-        model says whether using it costs something, never how much."""
-        return max(0, level) if drains else 0
-
-    def find_capability(self, name: str) -> Capability | None:
-        key = (name or "").strip().lower()
-        return next((c for c in self.capabilities if c.name.lower() == key), None)
-
-    def grant_capability(self, name: str, description: str = "",
-                         drains: bool = False, honor_cooldown: bool = True) -> bool:
-        """Establish a capability, or raise one the character already has by a level.
-
-        Never duplicates: the same name twice is the story deepening, not a second
-        thing. Refuses an empty name, and a raise inside the cooldown window (a
-        model that re-sends the grant every good practice scene would otherwise
-        hit the ceiling in one arc). Sheet imports bypass the cooldown - they are
-        restoring an earned level, not earning one. Returns False when nothing
-        changed, so a caller can tell a real grant from a no-op."""
-        name = (name or "").strip()
-        if not name:
-            return False
-        existing = self.find_capability(name)
-        if existing is None:
-            cap = Capability(
-                name=name, level=1, description=(description or "").strip(),
-                drains=bool(drains), earned_turn=self.session_turn, earned_day=self.day,
-                last_raised_turn=self.session_turn,
-            )
-            cap.max_charges = self._pool_for(cap.level, cap.drains)
-            cap.charges = cap.max_charges
-            self.capabilities.append(cap)
-            return True
-        if existing.level >= self.MAX_CAPABILITY_LEVEL:
-            return False
-        if (honor_cooldown and self.session_turn - existing.last_raised_turn
-                < self.LEVEL_RAISE_COOLDOWN_TURNS):
-            return False
-        existing.level += 1
-        existing.last_raised_turn = self.session_turn
-        # A later grant can establish that it costs something even if the first didn't
-        # (the fiction found the price); it never quietly takes that back.
-        existing.drains = existing.drains or bool(drains)
-        if description and not existing.description:
-            existing.description = description.strip()
-        gained = self._pool_for(existing.level, existing.drains) - existing.max_charges
-        existing.max_charges = self._pool_for(existing.level, existing.drains)
-        existing.charges = min(existing.max_charges, existing.charges + max(0, gained))
-        return True
-
-    # Rumors: enough open at once to feel like a living grapevine, few enough
-    # that each can matter. Resolved ones are history and get trimmed.
-    MAX_OPEN_RUMORS = 12
-    KEEP_RESOLVED_RUMORS = 10
-
-    def open_rumors(self) -> list["Rumor"]:
-        return [r for r in self.rumors if r.status == "open"]
-
-    def add_rumor(self, rumor_id: str, text: str, source: str = "") -> bool:
-        """Record talk the player heard. Refuses empties, duplicates (same id or
-        same claim), and anything past the open cap - the grapevine is finite."""
-        rid = (rumor_id or "").strip().lower()
-        text = (text or "").strip()
-        if not rid or not text or len(self.open_rumors()) >= self.MAX_OPEN_RUMORS:
-            return False
-        if any(r.id == rid or r.text == text for r in self.rumors):
-            return False
-        self.rumors.append(Rumor(id=rid, text=text, source=(source or "").strip(),
-                                 heard_turn=self.session_turn))
-        return True
-
-    def resolve_rumor(self, rumor_id: str, verdict: str, note: str = "") -> bool:
-        """Close a rumor the way play decided it. Unknown ids and bad verdicts are
-        no-ops; resolved history is trimmed so the ledger can't grow forever."""
-        rid = (rumor_id or "").strip().lower()
-        if verdict not in ("true", "false"):
-            return False
-        rumor = next((r for r in self.rumors if r.id == rid and r.status == "open"), None)
-        if rumor is None:
-            return False
-        rumor.status = verdict
-        rumor.note = (note or "").strip()
-        resolved = [r for r in self.rumors if r.status != "open"]
-        for stale in resolved[:-self.KEEP_RESOLVED_RUMORS]:
-            self.rumors.remove(stale)
-        return True
-
-    # Conditions are meant to be FEW and felt - a laundry list of five ailments
-    # reads as bookkeeping, not story - and the cap also stops a looping model
-    # from stacking them. The sap is one engine formula, mirrored exactly on end.
-    MAX_CONDITIONS = 4
-    CONDITION_SAP = 5
-
-    def find_condition(self, name: str) -> Condition | None:
-        key = (name or "").strip().lower()
-        return next((c for c in self.conditions if c.name.lower() == key), None)
-
-    def add_condition(self, name: str, description: str = "",
-                      single_use: bool = False, saps: bool = False) -> bool:
-        """Hang a condition on the character. Refuses an empty name, a duplicate
-        (the same name again is the story restating it, not a second curse), and
-        anything past the cap. A `saps` condition takes its toll immediately;
-        the toll is returned when it ends, never lost."""
-        name = (name or "").strip()
-        if not name or self.find_condition(name) or len(self.conditions) >= self.MAX_CONDITIONS:
-            return False
-        self.conditions.append(Condition(
-            name=name, description=(description or "").strip(),
-            single_use=bool(single_use), saps=bool(saps),
-            earned_turn=self.session_turn, earned_day=self.day,
-        ))
-        if saps:
-            self.max_hp = max(1, self.max_hp - self.CONDITION_SAP)
-            self.hp = max(1, min(self.hp, self.max_hp))
-        return True
-
-    def end_condition(self, name: str) -> Condition | None:
-        """Spend or lift a condition by name (the model reports WHEN via
-        condition_ended; this does the bookkeeping). Unknown names are a no-op.
-        Returns the ended condition so the caller can banner it."""
-        cond = self.find_condition(name)
-        if cond is None:
-            return None
-        self.conditions.remove(cond)
-        if cond.saps:
-            self.max_hp += self.CONDITION_SAP
-            self.hp = min(self.max_hp, self.hp + self.CONDITION_SAP)
-        return cond
-
-    INJURY_DAYS = {"beating": 2, "lethal": 7}
-
-    def injure(self, stakes: str, name: str = "", description: str = "") -> Condition | None:
-        """Hang a fight's injury on the character. The engine decides when and for how
-        long; the narrator only names it. The same injury again restarts its clock."""
-        name = (name or "").strip() or ("Bruised" if stakes == "beating" else "Wounded")
-        heals = self.day + self.INJURY_DAYS.get(stakes, 7)
-        if not self.find_condition(name):
-            self.add_condition(name, description, saps=True)
-        cond = self.find_condition(name)
-        if cond is not None:
-            cond.heals_day = max(cond.heals_day or 0, heals)
-        return cond
-
-    def _conditions_string(self) -> str:
-        parts = []
-        for c in self.conditions:
-            tags = [t for t, on in (("one use", c.single_use), ("saps", c.saps)) if on]
-            bit = c.name + (f" [{', '.join(tags)}]" if tags else "")
-            if c.description:
-                bit += f" - {c.description}"
-            parts.append(bit)
-        return " | ".join(parts)
-
-    def refresh_charges(self) -> None:
-        """Top every reserve back up once the day has turned. Keyed on the engine's own
-        day counter, so it needs no trust in the model and already covers both a night's
-        sleep and a multi-day `advance_days` jump."""
-        if self.day == self.charge_marker_day:
-            return
-        self.charge_marker_day = self.day
-        for c in self.capabilities:
-            c.charges = c.max_charges
-
-    # ── adjudicated actions (the freeform half of combat) ─────────────────────
-    # The model judges the fiction and hands back a tier; combat.py turns it into damage.
-    ADJ_ROUNDS = {"minor": 1, "moderate": 2, "major": 3}
-    # An enemy has to be genuinely losing before it can be talked into giving up, or a
-    # good line would end any fight. Engine decides that from HP, not from the prose.
-    SUBMIT_HP_FRACTION = 0.5
-
-    def spend_charge(self, name: str) -> bool:
-        """Spend one use of a draining capability. False when it isn't established, has
-        no reserve, or is empty. The caller decides what an empty reserve means; in
-        combat it fizzles, and in prose the narrator is told what's left."""
-        cap = self.find_capability(name)
-        if cap is None or not cap.drains:
-            return False
-        if cap.charges <= 0:
-            return False
-        cap.charges -= 1
-        return True
-
-    def add_effect(self, kind: str, amount: int, rounds: int, label: str = "") -> bool:
-        """Put a status effect on the player. Unknown kinds are refused rather than
-        carried around doing nothing."""
-        if kind not in EFFECT_KINDS or rounds <= 0:
-            return False
-        self.effects.append(StatusEffect(kind=kind, amount=max(0, amount),
-                                         rounds_left=rounds, label=(label or "").strip()))
-        return True
-
-    def _capabilities_string(self) -> str:
-        if not self.capabilities:
-            return "none established"
-        parts = []
-        for c in self.capabilities:
-            bit = f"{c.name} (level {c.level}/{self.MAX_CAPABILITY_LEVEL}"
-            if c.drains:
-                bit += f", {c.charges}/{c.max_charges} left today"
-            parts.append(bit + ")")
-        return " | ".join(parts)
-
-    def _advancements_string(self) -> str:
-        if not self.advancements:
-            return "none yet"
+    def _advancements_text(self) -> str:
         parts = []
         for kind, label in (("skill", "Skills"), ("reputation", "Reputation"), ("mark", "Marks")):
-            got = [a.name for a in self.advancements if a.kind == kind]
-            if got:
-                shown = got[-6:]  # the sheet keeps all; the per-turn line stays bounded
-                extra = f" (+{len(got) - len(shown)} older)" if len(got) > 6 else ""
-                parts.append(f"{label}: {', '.join(shown)}{extra}")
+            names = [item.name for item in self.advancements if item.kind == kind]
+            if names:
+                older = f" (+{len(names) - 6} older)" if len(names) > 6 else ""
+                parts.append(f"{label}: {', '.join(names[-6:])}{older}")
         return " | ".join(parts) or "none yet"
 
-    def _standing_string(self) -> str:
-        """How the gear fares at full HP, in the encounter words. Thresholds come from
-        the seeded simulation in tests/combat.py."""
+    def _standing_text(self) -> str:
         score = (list(WEAPON_VALUES).index(self.equipped_weapon.grade)
                  + list(ARMOR_VALUES).index(self.equipped_armor.grade))
         if score < 2:
@@ -1045,72 +609,74 @@ class EngineState:
             return "at full HP, hard is safe, deadly is a gamble"
         return "at full HP, deadly is about an even fight"
 
-    def to_prompt_string(self) -> str:
-        time_label = self._time_label()
-        clock_minutes = round(self.time_of_day * 60) % (24 * 60)
-        conditions_line = ""
+    def _inventory_text(self) -> str:
+        groups = (("Weapons", [item.name for item in self.weapons]), ("Armor", [item.name for item in self.armor]),
+                  ("Consumables", [f"{item.name} ({item.effect})" for item in self.consumables]),
+                  ("Trinkets", [item.name for item in self.trinkets]))
+        return " | ".join(f"{label}: {', '.join(names)}" for label, names in groups if names) or "nothing"
+
+    def _quests_text(self) -> str:
+        return " | ".join(f"[{q.id}] {q.title}: {q.description}" + (f" (progress: {q.stages[-1]})" if q.stages else "")
+                          for q in self.quests if q.status == "active") or "none"
+
+    def _conditions_text(self) -> str:
+        return " | ".join(c.name + (f" [{c.tags}]" if c.tags else "") + (f" - {c.description}" if c.description else "")
+                          for c in self.conditions)
+
+    def carried_text(self) -> str:
+        lines = [f"EQUIPPED: {self.equipped_weapon.label} | armor: {self.equipped_armor.label}",
+                 f"INVENTORY: {self._inventory_text()}",
+                 f"ACTIVE EFFECTS: {self.effects_text() or 'none'}",
+                 f"EARNED (permanent — let these colour how they act and how people treat them): {self._advancements_text()}"]
         if self.conditions:
-            conditions_line = ("\nRIDING ON THEM (conditions - true until ended; weave them "
-                               "into the story, and set condition_ended the very turn one is "
-                               f"spent, cured, or lifted): {self._conditions_string()}")
-        return f"""PLAYER: {self.player.name} | {self.player.background}
-WORLD / SETTING: {self.player.setting or DEFAULT_SETTING}
-LOCATION: {self.location}
-ACTIVE NPC: {self._active_npc_name()}
-TIME: {clock_minutes // 60:02d}:{clock_minutes % 60:02d}, {time_label} (day {self.day}, {self.season_label()})
-WEATHER: {self.weather or "not established yet"}
-HP: {self.hp}/{self.max_hp}
-COIN: {self.coin if self.coin is not None else "not tracked yet — when money first matters, establish a fitting purse with coin_delta"}
-EQUIPPED: {self.equipped_weapon.label} | armor: {self.equipped_armor.label}
-STANDING: {self._standing_string()}
-INVENTORY: {self._inventory_string()}
-ACTIVE EFFECTS: {self._effects_string()}
-EARNED (permanent — let these colour how they act and how people treat them): {self._advancements_string()}
-CAN DO (registered special capabilities; ordinary actions need no entry): {self._capabilities_string()}
-ACTIVE QUESTS: {self._quests_string()}
-PLAYER'S CHOSEN TONE: {self.player.tone or DEFAULT_TONE}
-CAMPAIGN NOTES: {self.player.notes or "none"}
-TURN: {self.session_turn}{conditions_line}"""
+            lines.append("RIDING ON THEM (conditions - true until ended; weave them into the story, and set "
+                         f"condition_ended the very turn one is spent, cured, or lifted): {self._conditions_text()}")
+        return "\n".join(lines)
+
+    def prompt_text(self) -> str:
+        minutes = round(self.time_of_day * 60) % (24 * 60)
+        focus = self.npcs[self.active_npc].label if self.active_npc in self.npcs else "none"
+        coin = self.coin if self.coin is not None else (
+            "not tracked yet — when money first matters, establish a fitting purse with coin_delta")
+        lines = [
+            f"PLAYER: {self.player.name} | {self.player.background}",
+            f"LOCATION: {self.location}",
+            f"ACTIVE NPC: {focus}",
+            f"TIME: {minutes // 60:02d}:{minutes % 60:02d}, {self.time_label()} (day {self.day}, {self.season_label()})",
+            f"WEATHER: {self.weather or 'not established yet'}",
+            f"HP: {self.hp}/{self.max_hp}",
+            f"COIN: {coin}",
+            self.carried_text(),
+            f"STANDING: {self._standing_text()}",
+            f"CAN DO (registered special capabilities; ordinary actions need no entry): {self.capabilities_text()}",
+            f"ACTIVE QUESTS: {self._quests_text()}",
+            f"TURN: {self.session_turn}",
+        ]
+        return "\n".join(lines)
 
 
-    # A 365-day year in four seasons (spring gets the leap-ish extra day). Real-year
-    # pacing works because multi-day passage is already first-class: rests, long
-    # travel, a week of lessons, and `advance_days` all move the calendar in jumps.
-    SEASONS = ("spring", "summer", "autumn", "winter")
-    SEASON_LENGTHS = (92, 91, 91, 91)
-    YEAR_DAYS = 365
+RECORDS = {"weapons": WeaponData, "armor": ArmorData, "consumables": ConsumableData, "trinkets": TrinketData,
+           "quests": QuestData, "advancements": Advancement, "capabilities": Capability, "conditions": Condition,
+           "rumors": Rumor, "effects": StatusEffect}
 
-    def _year_day(self) -> int:
-        return (self.day - 1 + self.season_offset) % self.YEAR_DAYS
 
-    def season_index(self) -> int:
-        d = self._year_day()
-        for i, length in enumerate(self.SEASON_LENGTHS):
-            if d < length:
-                return i
-            d -= length
-        return 0
+def _build(cls, data: dict):
+    known = {item.name for item in fields(cls)}
+    return cls(**{key: value for key, value in data.items() if key in known})
 
-    def season_label(self) -> str:
-        """The season as prose would say it: "early spring", "autumn", "late winter"."""
-        d = self._year_day()
-        for i, length in enumerate(self.SEASON_LENGTHS):
-            if d < length:
-                name = self.SEASONS[i]
-                if d < length // 4:
-                    return f"early {name}"
-                if d >= length - length // 4:
-                    return f"late {name}"
-                return name
-            d -= length
-        return self.SEASONS[0]
 
-    def _time_label(self) -> str:
-        h = self.time_of_day
-        if 5 <= h < 8:   return "early morning"
-        if 8 <= h < 12:  return "morning"
-        if 12 <= h < 14: return "midday"
-        if 14 <= h < 18: return "afternoon"
-        if 18 <= h < 21: return "evening"
-        if 21 <= h < 24: return "night"
-        return "deep night"
+def state_to_dict(state: EngineState) -> dict:
+    return asdict(state)
+
+
+def state_from_dict(data: dict) -> EngineState:
+    data = {**data, "player": _build(PlayerCharacter, data["player"]),
+            "npcs": {npc_id: _build(NPCRecord, record) for npc_id, record in data["npcs"].items()},
+            "equipped_weapon": _build(WeaponData, data["equipped_weapon"]),
+            "equipped_armor": _build(ArmorData, data["equipped_armor"])}
+    for key, cls in RECORDS.items():
+        data[key] = [_build(cls, record) for record in data[key]]
+    state = _build(EngineState, data)
+    state.equipped_weapon = next((w for w in state.weapons if w == state.equipped_weapon), state.equipped_weapon)
+    state.equipped_armor = next((a for a in state.armor if a == state.equipped_armor), state.equipped_armor)
+    return state

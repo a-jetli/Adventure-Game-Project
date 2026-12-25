@@ -1,4 +1,3 @@
-// Opens the window and runs the Python game behind it. See game/desktop_ui.py.
 const { app, BrowserWindow, ipcMain, dialog, shell, Menu, nativeTheme, screen } = require("electron");
 const { spawn } = require("node:child_process");
 const readline = require("node:readline");
@@ -8,14 +7,13 @@ const fs = require("node:fs");
 const ROOT = path.join(__dirname, "..");
 const DATA = process.env.GAME_DATA_DIR || path.join(ROOT, "data");
 app.setName("The Game");
-// Window settings stay inside the project, next to the saves.
 app.setPath("userData", path.join(DATA, "desktop"));
 
 let win, game, errors = "", leaving = false;
-let waiting = [];   // what Python said before the page was ready
+let waiting = [];
 
 function startGame() {
-  const args = process.env.GAME_BACKEND ? [process.env.GAME_BACKEND] : ["-m", "game.desktop_ui"];
+  const args = process.env.GAME_BACKEND ? [process.env.GAME_BACKEND] : ["-m", "game.window"];
   game = spawn(process.env.GAME_PYTHON || "python3", args, { cwd: ROOT });
   readline.createInterface({ input: game.stdout }).on("line", line => {
     if (waiting) waiting.push(line);
@@ -25,7 +23,7 @@ function startGame() {
     process.stderr.write(chunk);
     errors = (errors + chunk).slice(-3000);
   });
-  game.stdin.on("error", () => {});   // the game closed first
+  game.stdin.on("error", () => {});
   game.on("error", error => ended(-1, String(error)));
   game.on("exit", code => ended(code, errors));
 }
@@ -40,8 +38,6 @@ function ended(code, details) {
   leaving = true;
   app.quit();
 }
-
-// The window opens where it was left, unless that screen is gone.
 const PLACE = path.join(app.getPath("userData"), "window.json");
 function savedPlace() {
   try {
@@ -58,13 +54,12 @@ app.whenReady().then(() => {
   const { width, height } = screen.getPrimaryDisplay().workAreaSize;
   win = new BrowserWindow({
     width: Math.min(1320, width), height: Math.min(860, height), ...savedPlace(),
-    minWidth: 420, minHeight: 480, title: "The Game", backgroundColor: "#0b0c0f",
+    minWidth: 420, minHeight: 480, title: "The Game", backgroundColor: "#17110c",
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       sandbox: true, contextIsolation: true, nodeIntegration: false,
     },
   });
-  // The page never needs to go anywhere else.
   win.webContents.on("will-navigate", event => event.preventDefault());
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith("https://")) shell.openExternal(url);
@@ -73,18 +68,22 @@ app.whenReady().then(() => {
   win.on("close", event => {
     fs.writeFileSync(PLACE, JSON.stringify(win.getNormalBounds()));
     if (leaving || !game) return;
-    event.preventDefault();         // let Python save, then quit
+    event.preventDefault();
     leaving = true;
     tell({ t: "quit" });
     setTimeout(() => { game?.kill(); app.exit(); }, 6000).unref();
   });
   Menu.setApplicationMenu(Menu.buildFromTemplate([
-    { role: "appMenu" }, { role: "editMenu" },
+    { label: app.name, submenu: [{ role: "about" }, { type: "separator" },
+      { label: "Settings", accelerator: "CmdOrCtrl+,", click: () => win.webContents.send("view", "settings") },
+      { type: "separator" }, { role: "hide" }, { role: "hideOthers" }, { type: "separator" }, { role: "quit" }] }, { role: "editMenu" },
+    { label: "Panels", submenu: ["World", "You", "Exits", "People here", "Quests", "Rumors", "Bag", "Journal", "People", "Places"].map((label, i) => (
+      { label, accelerator: i < 9 ? `CmdOrCtrl+${i + 1}` : undefined, click: () => win.webContents.send("view", `panel:${i + 1}`) })) },
     { label: "View", submenu: [
       { label: "Bigger", accelerator: "CmdOrCtrl+=", click: () => win.webContents.send("view", "bigger") },
       { label: "Smaller", accelerator: "CmdOrCtrl+-", click: () => win.webContents.send("view", "smaller") },
       { label: "Normal size", accelerator: "CmdOrCtrl+0", click: () => win.webContents.send("view", "normal") },
-      { label: "Show or hide the side panel", accelerator: "CmdOrCtrl+\\", click: () => win.webContents.send("view", "side") },
+      { label: "Show or hide the panels", accelerator: "CmdOrCtrl+\\", click: () => win.webContents.send("view", "panels") },
       { type: "separator" }, { role: "togglefullscreen" }, { role: "toggleDevTools" }] },
     { role: "windowMenu" },
   ]));
@@ -93,7 +92,6 @@ app.whenReady().then(() => {
     waiting = null;
   });
   ipcMain.on("game", (_event, message) => tell(message));
-  // The title bar and the edge that shows while resizing follow the theme.
   ipcMain.on("look", (_event, { color, light }) => {
     nativeTheme.themeSource = light ? "light" : "dark";
     win.setBackgroundColor(color);

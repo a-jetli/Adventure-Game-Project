@@ -2,59 +2,49 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'">
 <title>The Game</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body class="title">
-<header id="top">
-  <canvas id="sky" aria-hidden="true"></canvas>
-  <div id="tools">
-    <button id="open-menu" title="Pause, saves and settings (Esc)">Menu</button>
-    <button id="open-reading" aria-haspopup="dialog" aria-expanded="false">Text</button>
-    <button id="open-side" aria-expanded="true">Side panel</button>
-  </div>
-  <div id="where"><div class="column">
-    <h1 id="place"></h1>
-    <p id="when"></p>
-  </div></div>
+<div id="front" class="tile" aria-hidden="true"><canvas id="scene"></canvas><p>The Game</p></div>
+
+<header id="bar">
+  <div id="vitals"></div>
+  <button id="open-panels" class="button" aria-expanded="true">Panels</button>
+  <button id="open-menu" class="button">Menu</button>
 </header>
 
 <main>
-  <div id="story" tabindex="-1" aria-live="polite"><div class="column" id="turns"></div></div>
-  <button id="more" hidden></button>
-
-  <div id="dock"><div class="column">
-    <section id="fight" hidden aria-label="Fight">
-      <div id="foes"></div>
-      <div id="choices"></div>
-      <form id="fight-form" hidden><input id="fight-text" autocomplete="off"><button>Do it</button><button type="button" id="fight-back">Back</button></form>
-    </section>
-    <div id="vitals">
-      <span class="health"><span id="hp-label"></span><span class="bar" id="hp-bar"><i></i><b></b></span></span>
-      <span id="coin"></span><span id="gear"></span><span id="buffs"></span>
-    </div>
-    <form id="composer">
-      <ul id="commands" role="listbox" hidden></ul>
-      <textarea id="input" rows="1" placeholder="What do you do?" aria-label="What do you do?" spellcheck="true"></textarea>
-      <button id="stop" type="button" hidden>Stop</button>
-      <button id="send">Send</button>
-    </form>
-  </div></div>
+  <section id="page" class="tile">
+    <div class="cap"><h1 id="place"></h1><p id="when" class="side"></p></div>
+    <div id="story" tabindex="-1" aria-live="polite"><div id="turns"></div></div>
+    <button id="more" class="button" hidden></button>
+  </section>
+  <section id="fight" class="tile" hidden aria-label="Fight">
+    <div class="cap"><h2>Fight</h2><p id="allies" class="side"></p></div>
+    <div id="foes"></div><div id="choices"></div>
+  </section>
+  <form id="composer" class="tile">
+    <div class="cap" aria-hidden="true"><h2>&gt;&gt;</h2></div>
+    <ul id="commands" role="listbox" hidden></ul>
+    <textarea id="input" rows="1" placeholder="What do you do?" aria-label="What do you do?" spellcheck="true"></textarea>
+    <button id="stop" class="button" type="button" hidden>Stop</button>
+    <button id="send" class="button">Send</button>
+  </form>
 </main>
 
-<aside id="side" aria-label="Around you"></aside>
+<aside id="panels" aria-label="Panels"><div class="column"></div><div class="column"></div></aside>
 
-<div id="card" role="dialog" hidden></div>
-
-<div id="reading" role="dialog" aria-label="Text" hidden>
-  <label>Size <input type="range" id="r-size" min="15" max="28" step="1"></label>
-  <label>Line width <input type="range" id="r-width" min="44" max="92" step="2"></label>
-  <label>Line spacing <input type="range" id="r-lead" min="1.35" max="2" step="0.05"></label>
-</div>
-
+<div id="card" class="tile" role="dialog" hidden></div>
 <div id="overlay" hidden></div>
-<script src="sky.js"></script>
+<div id="toast" class="tile" role="status" hidden></div>
+
+<script src="scene.js"></script>
+<script src="ui.js"></script>
+<script src="story.js"></script>
+<script src="panels.js"></script>
+<script src="menus.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -1,37 +1,12 @@
 .env
 .env.*
 !.env.example
-key.txt
 __pycache__/
 *.pyc
-*.pyo
-logs/
-data/
 .DS_Store
+data/
+desktop/node_modules/
 
-# Local plans, evaluation notes, and working documentation.
+# Private notes, kept out of the repo.
 /docs/
-
-# Local recordings and generated evaluation data.
-tests/playthrough.py
-tests/transcripts/
-tests/.gamelogs/
-tests/.session_state.pkl
-tests/.session_hot.json
-tests/.session_meta.json
-# Local scenario inputs.
-tests/inputs/
-tests/inputs_*.txt
-
-# per-save turn traces from logged saves (debug output; the debugging/ code is tracked)
-debugging/traces/
-debugging/memory-live/
-
-# Local archives and reference material.
-legacy/
-
-# personal resume audit (not repo content)
-resume_bullet.md
-
-# personal implementation review worksheet (not repo content)
-implementation_quiz.md
+DECISIONS.md
