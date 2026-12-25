@@ -450,6 +450,19 @@ class LocalWorld:
         return {entity.id: entity.name for entity in entities if entity is not None}
 
 
+def saved_campaign(path: str | Path) -> tuple[dict, dict]:
+    """What the save list shows, without opening and upgrading every campaign."""
+    db = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True, timeout=30)
+    try:
+        db.row_factory = sqlite3.Row
+        row = db.execute("SELECT * FROM campaign WHERE id = 1").fetchone()
+        if row["schema_version"] != SCHEMA_VERSION:
+            raise RuntimeError("this campaign belongs to another version")
+        return dict(row), json.loads(row["state_json"])
+    finally:
+        db.close()
+
+
 class CampaignStore:
     """Thread-safe campaign store. Every operation owns its SQLite connection."""
 
@@ -714,6 +727,8 @@ class CampaignStore:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE INDEX IF NOT EXISTS entity_name_lookup_idx
+                    ON entities(lower(trim(name)));
                 CREATE INDEX IF NOT EXISTS entity_alias_lookup_idx
                     ON entity_aliases(normalized_alias);
                 CREATE INDEX IF NOT EXISTS entity_parent_idx
@@ -816,24 +831,19 @@ class CampaignStore:
             if "recap" not in {row["name"] for row in db.execute("PRAGMA table_info(turns)")}:
                 db.execute("ALTER TABLE turns ADD COLUMN recap TEXT NOT NULL DEFAULT ''")
             # Existing rows predate the search triggers. Populate only missing IDs so
-            # opening a campaign stays idempotent and does not duplicate results.
+            # opening a campaign stays idempotent and does not duplicate results. The IDs are
+            # read once: a search table has no index on them, so asking per row takes seconds.
             db.executescript(
                 """
                 INSERT INTO facts_search(record_id, text)
                 SELECT f.id, f.text FROM facts f
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM facts_search s WHERE s.record_id = f.id
-                );
+                WHERE f.id NOT IN (SELECT record_id FROM facts_search);
                 INSERT INTO events_search(record_id, title, summary)
                 SELECT e.id, e.title, e.summary FROM events e
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM events_search s WHERE s.record_id = e.id
-                );
+                WHERE e.id NOT IN (SELECT record_id FROM events_search);
                 INSERT INTO arcs_search(record_id, title, summary)
                 SELECT a.id, a.title, a.summary FROM arcs a
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM arcs_search s WHERE s.record_id = a.id
-                );
+                WHERE a.id NOT IN (SELECT record_id FROM arcs_search);
                 INSERT INTO turns_search(record_id, body)
                 SELECT t.id,
                        t.player_input || ' ' || t.narrative || ' '
@@ -841,10 +851,7 @@ class CampaignStore:
                        || coalesce(t.state_changes_json, '') || ' '
                        || coalesce(t.accepted_changes_json, '')
                 FROM turns t
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM turns_search s
-                    WHERE CAST(s.record_id AS INTEGER) = t.id
-                );
+                WHERE t.id NOT IN (SELECT CAST(record_id AS INTEGER) FROM turns_search);
                 """
             )
 
@@ -1847,7 +1854,12 @@ class CampaignStore:
                    ORDER BY turn_number DESC LIMIT ?""", (limit,)).fetchall()
         return [(row["turn_number"], row["recap"]) for row in reversed(rows)]
 
-    def recent_turns(self, limit: int | None = None) -> list[TurnRecord]:
+    # What a turn's text needs. The rest is a full before-and-after record of every
+    # change, which grows to megabytes and takes far longer to read than the story.
+    _TEXT_COLUMNS = """t.id, t.turn_number, t.player_input, t.narrative, t.combat_json,
+        t.aftermath, '{}' AS state_changes_json, '{}' AS accepted_changes_json"""
+
+    def recent_turns(self, limit: int | None = None, text_only: bool = False) -> list[TurnRecord]:
         """Return prompt-visible source turns.
 
         Overflow remains visible while background story memory is pending. Once its
@@ -1859,7 +1871,7 @@ class CampaignStore:
         with self._connect() as db:
             rows = db.execute(
                 f"""
-                SELECT t.* FROM turns t
+                SELECT {self._TEXT_COLUMNS if text_only else "t.*"} FROM turns t
                 WHERE NOT EXISTS (
                       SELECT 1 FROM background_jobs j
                       WHERE j.job_kind = 'story_memory'
@@ -1891,7 +1903,7 @@ class CampaignStore:
         with self._write_lock, self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
-                """SELECT t.* FROM turns t
+                f"""SELECT {self._TEXT_COLUMNS} FROM turns t
                    WHERE NOT EXISTS (
                          SELECT 1 FROM background_jobs j
                          WHERE j.job_kind = 'story_memory'
@@ -1940,7 +1952,10 @@ class CampaignStore:
                     if int(existing["attempts"]) >= MAX_BACKGROUND_ATTEMPTS:
                         candidate = ArchiveCandidate(
                             revision=revision,
-                            turns=tuple(self._row_to_turn(row) for row in selected),
+                            turns=tuple(self._row_to_turn(row) for row in db.execute(
+                                f"""SELECT * FROM turns WHERE id IN (
+                                    {",".join("?" for _ in turn_ids)}) ORDER BY turn_number""",
+                                turn_ids)),
                             job_id=job_id,
                             schema_version=SCHEMA_VERSION,
                         )
@@ -3192,8 +3207,26 @@ class CampaignStore:
                 """,
                 (key, key),
             ).fetchall()
+        return self._only_match(rows, kind)
+
+    @staticmethod
+    def _only_match(rows, kind: str | None) -> str | None:
         matches = {row["id"] for row in rows if kind is None or row["kind"] == kind}
         return next(iter(matches)) if len(matches) == 1 else None
+
+    def alias_resolver(self) -> Callable[..., str | None]:
+        """`resolve_alias` for many names at once, from one read of the campaign."""
+        found: dict[str, list[sqlite3.Row]] = {}
+        with self._connect() as db:
+            for row in db.execute(
+                """SELECT id, kind, lower(trim(name)) AS key FROM entities
+                   WHERE retired_turn_id IS NULL
+                   UNION ALL
+                   SELECT e.id, e.kind, a.normalized_alias FROM entity_aliases a
+                   JOIN entities e ON e.id = a.entity_id WHERE e.retired_turn_id IS NULL"""):
+                found.setdefault(row["key"], []).append(row)
+        return lambda name, kind=None: self._only_match(
+            found.get(normalize_alias(name or ""), ()), kind)
 
     def ensure_entities(
         self,
@@ -3241,12 +3274,12 @@ class CampaignStore:
                 aliases = [(display, key) for display, key in aliases if key not in taken]
                 marks = ",".join("?" for _ in normalized)
                 candidates = db.execute(
-                    f"""SELECT DISTINCT e.id, e.kind, e.name
-                        FROM entities e LEFT JOIN entity_aliases a
-                          ON a.entity_id = e.id
+                    f"""SELECT e.id, e.kind, e.name
+                        FROM entities e
                         WHERE e.retired_turn_id IS NULL AND (
                             lower(trim(e.name)) IN ({marks})
-                            OR a.normalized_alias IN ({marks})
+                            OR e.id IN (SELECT entity_id FROM entity_aliases
+                                        WHERE normalized_alias IN ({marks}))
                         )""",
                     [*normalized, *normalized],
                 ).fetchall()

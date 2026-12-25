@@ -123,6 +123,7 @@ class GameSession:
         self.store = store
         self._serialize_state = serialize_state
         self._session_stats = session_stats
+        self.summary_model = model
         self._background_messages: list[str] = []
         self.store.recover_interrupted_jobs()
         self._reviews_enabled = client is not None and config.WORLD_REVIEWS
@@ -134,7 +135,7 @@ class GameSession:
                 run = refresh_arc_candidate
             else:
                 run = compact_candidate
-            return run(client, candidate, model=model, session_stats=session_stats)
+            return run(client, candidate, model=self.summary_model, session_stats=session_stats)
 
         self._worker = CompactionWorker(run_job)
 
@@ -212,7 +213,7 @@ class GameSession:
             world_blocks.append(deadlines)
         return CampaignContext(
             index=index,
-            transcript=tuple(format_recent_transcript(self.store.recent_turns())),
+            transcript=tuple(format_recent_transcript(self.store.recent_turns(text_only=True))),
             world=tuple(world_blocks),
             retrieved=retrieved,
             pacing=format_story_pacing(self.store.story_activity(), self.state.session_turn),

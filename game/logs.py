@@ -5,7 +5,7 @@ from .engine import (
     TrinketData, QuestData, StatusEffect, NPCRecord, Advancement,
     Capability, Condition, Front, Rumor,
 )
-from .memory import CampaignStore
+from .memory import CampaignStore, saved_campaign
 from .regions import campaign_seed
 
 FILE_LOCK = threading.RLock()
@@ -181,9 +181,7 @@ def list_saves() -> list[dict]:
 
     def _meta(slot: str, path: str):
         try:
-            store = CampaignStore(path)
-            meta = store.metadata()
-            data = store.load_state()
+            meta, data = saved_campaign(path)
         except Exception:
             return None
         if not meta or not data:
@@ -231,7 +229,7 @@ def load_game(slot: str = "autosave") -> tuple[EngineState, list[str]] | None:
             return None
         store = CampaignStore(path)
         data = store.load_state()
-        recent = [turn.prompt_text() for turn in store.recent_turns()]
+        recent = [turn.prompt_text() for turn in store.recent_turns(text_only=True)]
     if data is None:
         return None
     state, _ = state_from_dict(data)

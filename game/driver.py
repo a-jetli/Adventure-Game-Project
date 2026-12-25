@@ -13,6 +13,7 @@ code (window + 60-FPS loop).
 
 import os
 import random
+import re
 import threading
 import time
 from game import config
@@ -128,7 +129,7 @@ def _known_places(state: EngineState) -> list[str]:
     return sorted(p for p in places if p)
 
 
-def _entity_info_for_ui(state: EngineState, store=None) -> dict[str, str]:
+def _entity_info_for_ui(state: EngineState, store=None, resolve=None) -> dict[str, str]:
     """Inspect descriptions from saved engine records plus player-known world facts."""
     info: dict[str, str] = {}
 
@@ -144,7 +145,8 @@ def _entity_info_for_ui(state: EngineState, store=None) -> dict[str, str]:
         if rec.description:
             body.append(rec.description)
         if rec.location:
-            body.append(f"Last known at {rec.location}.")
+            body.append("Here with you." if rec.location == state.location
+                        else f"Last seen at {rec.location}.")
         info[rec.name] = head + ("\n" + " ".join(body) if body else "")
 
     # incoming edges (dest -> how you'd approach it), so even an unvisited
@@ -178,12 +180,12 @@ def _entity_info_for_ui(state: EngineState, store=None) -> dict[str, str]:
         info[t.name] = t.name + (f"\n{t.description}" if t.description else "")
 
     if store is not None:
-        facts = store.known_facts()
+        facts, resolve = store.known_facts(), resolve or store.alias_resolver()
         targets = [
-            (rec.name, _resolve_npc_entity(store, rec))
+            (rec.name, _resolve_npc_entity(resolve, rec))
             for rec in state.npcs.values() if rec.name
         ] + [
-            (name, store.resolve_alias(name, kind="location"))
+            (name, resolve(name, kind="location"))
             for name in _known_places(state)
         ]
         for name, entity_id in targets:
@@ -198,14 +200,14 @@ def _entity_info_for_ui(state: EngineState, store=None) -> dict[str, str]:
     return info
 
 
-def _resolve_npc_entity(store, rec) -> str | None:
+def _resolve_npc_entity(resolve, rec) -> str | None:
     return (
-        store.resolve_alias(rec.id, kind="person")
-        or store.resolve_alias(rec.name, kind="person")
+        resolve(rec.id, kind="person")
+        or resolve(rec.name, kind="person")
     )
 
 
-def _npc_aliases_for_ui(state: EngineState, store=None) -> dict[str, str]:
+def _npc_aliases_for_ui(state: EngineState, store=None, resolve=None) -> dict[str, str]:
     """Map unique saved NPC aliases to canonical names without guessing collisions."""
     taken = {
         normalize_alias(name)
@@ -224,11 +226,13 @@ def _npc_aliases_for_ui(state: EngineState, store=None) -> dict[str, str]:
             if len(key) >= 3 and key not in taken:
                 owners[key] = rec if owners.get(key, rec) is rec else None
 
+    if store is not None and resolve is None:
+        resolve = store.alias_resolver()
     aliases = {}
     for key, rec in owners.items():
         if rec is None or not rec.name:
             continue
-        if store is not None and store.resolve_alias(key) != _resolve_npc_entity(store, rec):
+        if store is not None and resolve(key) != _resolve_npc_entity(resolve, rec):
             continue
         aliases[key] = rec.name
     return aliases
@@ -238,15 +242,16 @@ def _refresh_ui(ui: GameUIProtocol, state: EngineState, store=None):
     """Push current engine state into the highlight context, the entity detail
     (a hover tooltip in pygame, the Inspect card in Textual), and the persistent
     status bar. Called whenever state changes."""
+    resolve = store.alias_resolver() if store is not None else None
     ui.set_context(
         state.player.name,
         _known_places(state),
         _all_items_for_ui(state),
         _known_npcs_for_ui(state),
-        info=_entity_info_for_ui(state, store),
+        info=_entity_info_for_ui(state, store, resolve),
     )
     if hasattr(ui, "set_npc_aliases"):
-        ui.set_npc_aliases(_npc_aliases_for_ui(state, store))
+        ui.set_npc_aliases(_npc_aliases_for_ui(state, store, resolve))
     ui.set_status(
         state.hp, state.max_hp, state.location, state._time_label(),
         state.equipped_weapon.name, state.equipped_armor.name,
@@ -265,6 +270,8 @@ def _refresh_ui(ui: GameUIProtocol, state: EngineState, store=None):
             hour=state.time_of_day,
             weather=state.weather,
             season=state.season_label(),
+            place_type=state.location_types.get(state.location, ""),
+            setting=state.player.setting,
             coin=state.coin,
             buffs="" if buffs == "none" else buffs,
             people=[(rec.label, _disposition_word(rec.disposition))
@@ -319,7 +326,8 @@ def _save_label(meta: dict) -> str:
 def _unique_slot(name: str) -> str:
     """A save-slot name derived from the character name, avoiding collisions
     with existing slots."""
-    base = (name or "adventurer").strip() or "adventurer"
+    # File systems allow 255 bytes for a whole file name.
+    base = (name or "").strip().encode()[:150].decode(errors="ignore").strip() or "adventurer"
     if not os.path.exists(logs._slot_path(base)):
         return base
     n = 2
@@ -403,85 +411,60 @@ def run_setup(ui: GameUIProtocol, forced: bool = False) -> bool:
 
 
 COMMANDS_HELP = (
-    "Type anything to act — talk, move, fight, search. New here? Try /tutorial.\n"
-    "Quick read-outs:\n"
+    "Type anything to act: talk, move, fight, search. New here? Try /tutorial.\n"
+    "Look something up:\n"
     "  /inventory · /hp · /coin · /time · /weather · /location · /map\n"
-    "  /quests · /rumors · /people · /chronicle · /journal\n"
-    "Do things:\n"
-    "  /use [item] · /equip [item] · /read [doc] · /save [name]\n"
+    "  /quests · /rumors · /people · /chronicle · /journal · /sheet\n"
+    "Do something:\n"
+    "  /use [item] · /equip [item] · /read [item] · /save [name]\n"
     "Other:\n"
-    "  /sheet · /load · /tutorial · /settings · /theme · /help · /quit\n"
-    "While thinking: read-only commands still work; /cancel stops the request.\n"
-    "Names, places and items are colour-coded — pick one from the Inspect card in the\n"
-    "sidebar to read what it is. Press any key to skip the typewriter; scroll to read\n"
-    "back. Esc pauses / backs out of menus."
+    "  /load · /tutorial · /settings · /theme · /help · /quit\n"
+    "While the narrator is writing you can still look things up. /cancel stops the reply.\n"
+    "Underlined names open a short description. Esc finishes text that is still\n"
+    "appearing, then opens the menu."
 )
 
 
-# First-pass tutorial — a stack of read-aloud cards covering every feature. Shown
-# via /tutorial, the opening menu's "How to play", and pointed at on a new game.
+# Shown by /tutorial and the opening menu's "How to play".
 TUTORIAL_PAGES = [
     ("How to play", (
-        "This is your story, told a turn at a time. Type what your character does in\n"
-        "plain words — \"I push the door open\", \"I ask the smith about the bridge\",\n"
-        "\"I draw my knife and charge\". There's no fixed list for actions; try anything.\n"
-        "The world answers honestly and REMEMBERS — the people you meet, the places you\n"
-        "go, and what you do all persist and come back later.\n"
-        "The Your story screen has free-text fields for name, background, setting,\n"
-        "tone, and extra notes. All are optional. Gray examples aren't submitted.\n"
-        "A blank setting means medieval fantasy. No class or preset character is chosen."
-    )),
-    ("Reading the screen", (
-        "Top bar: your HP, where you are, the day and hour, your purse, and your gear\n"
-        "— always visible.\n"
-        "The right sidebar: World shows the place, time, and weather. Inspect sits\n"
-        "just below it, followed by who's here, the ways out,\n"
-        "your quests, an Inspect list, and the commands. Highlighted words are things\n"
-        "the world is tracking; pick one from Inspect to read what it is.\n"
-        "The sidebar is yours to arrange: click a card's header and press Ctrl+↑/↓\n"
-        "to move it — the order sticks between sessions. Tips live under the\n"
-        "Commands & tips card.\n"
-        "Text types itself in; press any key to skip to the end. Scroll up to re-read\n"
-        "anything — it won't drag you back down until you act."
-    )),
-    ("Quick read-outs (instant — they don't cost a turn)", (
-        "  /inventory  what you're carrying      /map        places you've been + links\n"
-        "  /hp         your health               /people     who you've met & how they feel\n"
-        "  /coin       your purse                /chronicle  what you've changed in the world\n"
-        "  /time       day, hour & season        /weather    the sky right now\n"
-        "  /location   where you are             /quests     your active objectives\n"
-        "  /rumors     talk you've heard — some of it true   /read [doc]  reread any\n"
-        "              letter, notice, or paper you carry\n"
-        "Act on your gear:   /use [item]    ·    /equip [item]"
-    )),
-    ("Saves", (
-        "The game autosaves every turn. /save [name] writes an extra campaign copy,\n"
-        "and /load jumps to any save mid-game."
+        "Type what your character does in plain words: \"I push the door open\",\n"
+        "\"I ask the smith about the bridge\", \"I draw my knife and charge\".\n"
+        "There is no list of actions. Try anything you like.\n\n"
+        "The world remembers. The people you meet, the places you go and what you\n"
+        "do all come back later."
     )),
     ("Your character", (
-        "The Your story screen lets you start from scratch\n"
-        "with your own name, background, setting, tone, and notes. Describe any\n"
-        "starting gear in your background. There's no class picker or sheet import.\n"
-        "You also earn things by playing — a skill you've honed, a reputation you've\n"
-        "picked up, or a mark a bad beating left on you. They come from what you\n"
-        "actually did, colour how the story treats you, and are never announced.\n"
-        "The world can also hang temporary things on you — a fever, a curse, a\n"
-        "blessing with one use in it. /hp shows what's riding on you; the story\n"
-        "clears it when it's spent, cured, or lifted.\n"
-        "/sheet shows your current character without exporting a file."
+        "Name, background, setting, tone and notes are all optional. A blank setting\n"
+        "means medieval fantasy. Mention any starting gear in your background.\n\n"
+        "You earn things by playing: a skill you have practised, a reputation, a mark\n"
+        "a bad fight left on you. The story can also put something on you for a while,\n"
+        "such as a fever, a curse or a blessing. /hp shows what you carry that way,\n"
+        "and /sheet shows your whole character."
     )),
-    ("Settings & control", (
-        "Esc pauses the game (Resume / Load a save / Settings / Save & main menu /\n"
-        "Save & quit) and backs you out of any menu.\n"
-        "  /settings   provider, theme, text speed\n"
-        "  /theme      choose a color theme\n"
-        "  /help       the short command list      /quit   save and exit\n"
-        "Up/Down arrows in the input box recall what you typed before.\n"
-        "In a fight you get buttons: Attack, Act, Brace, Use Item, Flee. Each enemy\n"
-        "shows what it's about to do, and the engine always does exactly that, so a\n"
-        "wind-up is your cue to brace or to kill it first. Act lets you type anything\n"
-        "at all: a trick, a threat, a working, or giving up. It has to be something you could\n"
-        "actually do, and the world decides how it lands."
+    ("Looking things up", (
+        "Underlined words are people, places and things the game is keeping track of.\n"
+        "Choose one to read about it.\n\n"
+        "Typing / lists the commands. These never use up a turn:\n"
+        "  /inventory  /people  /quests  /map  /journal  /chronicle  /rumors\n"
+        "  /hp  /coin  /time  /weather  /location  /sheet\n"
+        "  /read [item] opens a letter or book you carry.\n\n"
+        "/use [item] and /equip [item] act on your gear."
+    )),
+    ("Fights", (
+        "Each enemy shows what it is about to do, and it always does exactly that.\n"
+        "A heavy blow being wound up is your cue to brace, or to drop them first.\n\n"
+        "Act lets you type anything: a trick, a threat, giving up. It has to be\n"
+        "something you could really do.\n\n"
+        "Losing is a setback, not the end. Some fights are brawls where nobody\n"
+        "means to kill. You can close the game mid-fight and pick it up later."
+    )),
+    ("Saving and settings", (
+        "The game saves every turn. /save [name] keeps an extra copy, and /load opens\n"
+        "any save.\n\n"
+        "Esc finishes text that is still appearing. Press it again for the menu, with\n"
+        "saves and settings. In a menu it goes back.\n\n"
+        "Up and Down in the box where you type bring back your earlier moves."
     )),
 ]
 
@@ -598,6 +581,14 @@ def settings_menu(ui: GameUIProtocol):
             run_setup(ui)
 
 
+def _use_new_provider(client, session) -> None:
+    """A key or provider changed in Settings applies to the open campaign too. The
+    session's background worker shares this client, so it is changed in place."""
+    fresh = config.make_client()
+    client.api_key, client.base_url = fresh.api_key, fresh.base_url
+    session.summary_model = config.MODEL_SUMMARY
+
+
 def _streaming_sink(ui: GameUIProtocol):
     """Build an on_delta callback that swaps the 'thinking' spinner for live
     narrative on the first streamed token. Returns (on_delta, streamed), where
@@ -615,28 +606,34 @@ def _streaming_sink(ui: GameUIProtocol):
     return on_delta, streamed
 
 
+def _plain_sheet(state, known_facts) -> str:
+    return re.sub(r"^#+ |\*\*", "", format_character_sheet(state, known_facts), flags=re.M)
+
+
 def _read_only_commands(state, store=None):
     saved = store.load_state() if store else None
     snapshot, _ = state_from_dict(saved or _state_to_dict(state, []))
     facts = tuple(store.known_facts()) if store else ()
     identities = {}
     if store:
+        resolve = store.alias_resolver()
         for npc in snapshot.npcs.values():
             for name in (npc.id, npc.name):
-                identities[name] = store.resolve_alias(name, kind="person")
+                identities[name] = resolve(name, kind="person")
     view = SimpleNamespace(known_facts=lambda: facts,
-                           resolve_alias=lambda name, **_: identities.get(name))
+                           resolve_alias=lambda name, **_: identities.get(name),
+                           recaps=store.recaps if store else lambda limit: [])
     allowed = {"inventory", "inv", "i", "hp", "health", "status", "conditions",
                "time", "clock", "day", "season", "weather", "sky", "coin", "purse",
                "money", "gold", "location", "where", "map", "paths", "quests", "quest",
                "questlog", "people", "who", "npcs", "chronicle", "world", "facts",
-               "history", "rumors", "rumor", "talk", "read"}
+               "history", "rumors", "rumor", "talk", "read", "journal", "recap"}
     def read(cmd):
         word = cmd.strip().lower().split(maxsplit=1)[0] if cmd.strip() else "help"
         if word in {"help", "commands", "?"}:
             return COMMANDS_HELP + "\nWhile thinking: read-only commands or /cancel."
         if word in {"sheet", "character", "char"}:
-            return format_character_sheet(snapshot, facts)
+            return _plain_sheet(snapshot, facts)
         return handle_local_command(cmd, snapshot, view) if word in allowed else None
     return read
 
@@ -709,10 +706,13 @@ def _call_turn_impl(ui: GameUIProtocol, client, system_prompt, state,
     if getattr(ui, "running", True):
         message = ("Cancelled. Nothing from this request was applied." if control.cancelled.is_set()
                    else failure_message(last_error))
-        ui.add_system(message + " Your input is kept; edit or send it again.")
         restore = getattr(ui, "restore_input", None)
-        if restore and force_situation not in {"opening", "aftermath", "defeat"}:
-            restore(prompt_text)
+        if force_situation in {"opening", "aftermath", "defeat"}:
+            ui.add_system(message)
+        else:
+            ui.add_system(message + " Your input is kept; edit or send it again.")
+            if restore:
+                restore(prompt_text)
     return None, [False]
 
 
@@ -774,21 +774,23 @@ def _land_turn(ui: GameUIProtocol, state, response, streamed, debug_label: str,
     _debug_log(state.session_turn, debug_label, response.narrative)
 
 
-def _resume_session(ui: GameUIProtocol, client, state, recent_transcript, store=None):
-    """Show current state and the last saved turn without another model call."""
+def _resume_session(ui: GameUIProtocol, state, store):
+    """Pick the story back up from saved records, without another model call."""
     _refresh_ui(ui, state, store)
     ui.add_system(f"Welcome back, {state.player.name}. Day {state.day}, "
                   f"turn {state.session_turn}.", instant=True)
-    ui.add_system(f"Location: {state.location} | HP: {state.hp}/{state.max_hp}", instant=True)
-    inv = format_inventory_display(state)
-    inv_title, _, inv_body = inv.partition("\n")
-    ui.add_panel(inv_title, inv_body)
-    journal = format_journal(store, limit=6) if store else ""
+    journal = format_journal(store, limit=6)
     if journal:
         ui.add_panel("Recently", journal)
-    if recent_transcript:
-        ui.add_system("Last completed turn:", instant=True)
-        ui.add_narrative(recent_transcript[-1], instant=True)
+    for turn in store.recent_turns(limit=3, text_only=True):
+        if not turn.player_input.startswith("["):  # the opening scene had no move
+            ui.add_player_input(turn.player_input)
+        ui.add_narrative(turn.narrative, instant=True)
+        if turn.combat:
+            ui.add_combat_text(f"The fight: {turn.combat['result']}. "
+                               + ", ".join(turn.combat["log"]), animate=False)
+        if turn.aftermath:
+            ui.add_narrative(turn.aftermath, instant=True)
 
 
 _AFTERMATH_PROMPTS = {
@@ -1043,6 +1045,8 @@ class GUICombatInterface(CombatInterface):
         choice = self.ui.get_combat_action(
             [(e.name, e.id) for e in alive], focus=focus)
         self._require_open()
+        if choice == "__back__":
+            return None
         target = next((e for e in alive if e.id == choice), alive[focus])
         self._last_target_id = target.id
         return target
@@ -1255,7 +1259,7 @@ def game_thread(ui: GameUIProtocol):
             state, recent_transcript = loaded
             current_slot = slot
             store = CampaignStore(logs._slot_path(slot))
-            _resume_session(ui, client, state, recent_transcript, store=store)
+            _resume_session(ui, state, store)
         else:
             ui.add_system("Save could not be loaded. Starting new game.")
             state, recent_transcript, current_slot, store, session = new_game(
@@ -1317,7 +1321,7 @@ def game_thread(ui: GameUIProtocol):
         if state.logging_on:
             trace.start(_trace_path(slot), resume=True)
         ui.clear()
-        _resume_session(ui, client, state, recent_transcript, store=store)
+        _resume_session(ui, state, store)
 
     exit_action = None
     # main loop
@@ -1342,6 +1346,7 @@ def game_thread(ui: GameUIProtocol):
         # Esc during play opens the pause menu rather than quitting.
         if player_input == PAUSE_SENTINEL:
             action = pause_menu(ui, state)
+            _use_new_provider(client, session)
             if action in ("quit", "menu"):
                 exit_action = action
                 break
@@ -1383,8 +1388,9 @@ def game_thread(ui: GameUIProtocol):
                 ui.add_player_input(player_input)
                 if low in ("settings", "options", "config"):
                     settings_menu(ui)
+                    _use_new_provider(client, session)
                 elif low in ("sheet", "character", "char"):
-                    ui.add_panel("Character sheet", format_character_sheet(state, session.store.known_facts()))
+                    ui.add_panel("Character sheet", _plain_sheet(state, session.store.known_facts()))
                 elif low in ("load", "loadgame"):
                     saves = list_saves()
                     if not saves:

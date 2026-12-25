@@ -111,6 +111,18 @@ Each past turn is its own message, and the newest one carries an OpenAI cache ma
 
 A person's looks are sent when the player first meets them, when the looks change, after 25 turns apart, or when the player looks closely. Their role, voice and temperament are sent whenever they are in focus.
 
+## Desktop window
+
+`desktop/` holds the graphical interface, an Electron app. It needs Node.js.
+
+```bash
+cd desktop
+npm install   # first time only, about 275 MB, all inside desktop/
+npm start
+```
+
+`desktop/main.js` opens the window and runs `python3 -m game.desktop_ui`. The two exchange JSON lines over the process's input and output, so there is no server. Python keeps every rule and save. `desktop/app.js` only draws what it is sent and reports what the player does. Set `GAME_PYTHON` to use another Python. Window settings are stored in `data/desktop/`. Deleting `desktop/` removes this interface; the terminal version (`python3 game_tui.py`) uses the same saves.
+
 ## Combat
 
 The narrator picks a danger level, up to two traits and gear grades. Python sets every number from them and runs the rounds. A fight is saved at the start of each round, so closing the game or a crash resumes it there. A brawl kills nobody, and typing that you give up ends any fight as a loss. Injuries heal after 2 days in the campaign for a brawl or 7 for a deadly fight.
@@ -128,6 +140,7 @@ The narrator picks a danger level, up to two traits and gear grades. Python sets
 | `game/regions.py` | Region seeds and which region a place belongs to |
 | `game/relevance.py` | Points that order facts and open threads for the current turn |
 | `game/consequences.py` | Rules the narrator attaches to a fact, such as an item hold that ends at 18:00 |
+| `game/desktop_ui.py`, `desktop/` | The desktop window |
 | `game/combat.py` | Fight rounds and every combat number |
 | `game/packet.py` | Prompt layout and size limits |
 

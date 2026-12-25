@@ -351,7 +351,8 @@ class CombatInterface:
         # Returns "attack", "brace", "act" (the freeform box), "item", or "flee"
         pass
 
-    def choose_target(self, alive: list[Enemy]) -> Enemy:
+    def choose_target(self, alive: list[Enemy]) -> Enemy | None:
+        # None goes back to the choice of action.
         pass
 
     def choose_item(self, state: EngineState) -> int | None:
@@ -443,6 +444,9 @@ def run_combat(state: EngineState, encounters: list[EnemyDescriptor],
             if choice == "attack":
                 # One enemy left? Don't make them confirm what they obviously meant.
                 target = alive[0] if len(alive) == 1 else interface.choose_target(alive)
+                if target is None:
+                    acted = False
+                    continue
                 last_target_id = target.id
                 hit = PLAYER_HIT - (0.15 if "quick" in target.traits else 0)
                 if random.random() < hit:

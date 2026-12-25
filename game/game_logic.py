@@ -414,7 +414,8 @@ def handle_local_command(cmd: str, state: EngineState, store=None):
     if word in ("chronicle", "world", "facts", "history"):
         return format_world_chronicle(store.known_facts() if store else ())
     if word in ("journal", "recap"):
-        return (store and format_journal(store)) or "Nothing in the journal yet."
+        lines = format_journal(store) if store else ""
+        return "Journal\n" + lines if lines else "Nothing in the journal yet."
     if word in ("rumors", "rumor", "talk"):
         return format_rumors(state)
     if word == "read":

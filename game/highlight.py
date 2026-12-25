@@ -99,31 +99,34 @@ def compute_highlight_spans(
     npc_aliases = npc_aliases or {}
     spans: list[tuple[int, int, str, str | None]] = []
 
+    lowered = text.lower()  # most known names are not in a given passage
     if player_name:
         for m in re.finditer(re.escape(player_name), text, re.IGNORECASE):
             spans.append((m.start(), m.end(), ROLE_NAME, player_name.lower()))
     for loc in locations:
-        if len(loc) < 3:
+        if len(loc) < 3 or loc.lower() not in lowered:
             continue
         for m in re.finditer(re.escape(loc), text, re.IGNORECASE):
             spans.append((m.start(), m.end(), ROLE_LOCATION, loc.lower()))
     for item in items:
-        if len(item) < 3:
+        if len(item) < 3 or item.lower() not in lowered:
             continue
         for m in re.finditer(re.escape(item), text, re.IGNORECASE):
             spans.append((m.start(), m.end(), ROLE_ITEM, item.lower()))
     for descriptor in descriptors:
+        if descriptor not in lowered:
+            continue
         for m in re.finditer(rf"\b{re.escape(descriptor)}\b", text, re.IGNORECASE):
             spans.append((m.start(), m.end(), ROLE_DESCRIPTOR, None))
     for npc in npcs:
-        if len(npc) < 3:
+        if len(npc) < 3 or npc.lower() not in lowered:
             continue
         for m in re.finditer(re.escape(npc), text, re.IGNORECASE):
             spans.append((m.start(), m.end(), ROLE_NPC, npc.lower()))
     for alias, canonical in sorted(
         npc_aliases.items(), key=lambda pair: len(pair[0]), reverse=True
     ):
-        if len(alias) < 3 or not canonical:
+        if len(alias) < 3 or not canonical or alias.lower() not in lowered:
             continue
         for m in re.finditer(rf"(?<!\w){re.escape(alias)}(?!\w)", text, re.IGNORECASE):
             spans.append((m.start(), m.end(), ROLE_NPC, canonical.lower()))

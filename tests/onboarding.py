@@ -127,36 +127,33 @@ class CampaignPreferenceTests(unittest.TestCase):
 
 
 class CampaignResumeTests(unittest.TestCase):
-    def test_early_save_replays_only_last_turn_including_combat_aftermath(self):
+    def test_reopening_replays_the_last_moves_and_replies_including_a_fight(self):
         state = EngineState(PlayerCharacter("Ada", "", ""))
-        state.session_turn = 2
         with tempfile.TemporaryDirectory() as directory:
-            with patch.object(logs, "SAVES_DIR", directory):
-                logs.save_game(state, [], "resume")
-                store = CampaignStore(logs._slot_path("resume"))
-                store.append_turn(1, "Look around.", "A quiet street.", {})
-                store.append_turn(
-                    2, "Protect Mara.", "You step between them. [No retreat.]", {},
-                    combat={"result": "victory", "log": ["The thief flees."]},
-                    aftermath="Mara thanks you.",
-                )
-                loaded, transcript = logs.load_game("resume")
-        ui, client = Mock(), Mock()
-        _resume_session(ui, client, loaded, transcript)
-        ui.add_narrative.assert_called_once_with(transcript[-1], instant=True)
-        recalled = ui.add_narrative.call_args.args[0]
-        self.assertIn("[No retreat.]", recalled)
-        self.assertIn("Combat: victory. The thief flees.", recalled)
-        self.assertIn("Aftermath: Mara thanks you.", recalled)
-        self.assertNotIn("A quiet street.", recalled)
-        self.assertEqual(client.mock_calls, [])
+            store = CampaignStore(Path(directory) / "resume.sqlite3")
+            store.append_turn(1, "[opening scene]", "You wake.", {})
+            store.append_turn(2, "Look around.", "A quiet street.", {})
+            store.append_turn(
+                3, "Protect Mara.", "You step between them. [No retreat.]", {},
+                combat={"result": "victory", "log": ["The thief flees"]},
+                aftermath="Mara thanks you.",
+            )
+            ui = Mock()
+            _resume_session(ui, state, store)
+        told = [c.args[0] for c in ui.method_calls
+                if c[0] in ("add_player_input", "add_narrative", "add_combat_text")]
+        self.assertEqual(told, [
+            "You wake.", "Look around.", "A quiet street.",
+            "Protect Mara.", "You step between them. [No retreat.]",
+            "The fight: victory. The thief flees", "Mara thanks you."])
 
     def test_save_without_source_turns_still_resumes(self):
-        ui, client = Mock(), Mock()
-        _resume_session(ui, client, EngineState(PlayerCharacter("Ada", "", "")), [])
+        ui = Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            _resume_session(ui, EngineState(PlayerCharacter("Ada", "", "")),
+                            CampaignStore(Path(directory) / "empty.sqlite3"))
         ui.add_narrative.assert_not_called()
-        ui.add_panel.assert_called_once()
-        self.assertEqual(client.mock_calls, [])
+        ui.add_system.assert_called_once()
 
 
 if __name__ == "__main__":

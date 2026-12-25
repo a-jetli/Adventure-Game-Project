@@ -293,7 +293,7 @@ session.record_turn('Interrupted action', 'Unsaved prose', {}, before)
         self.state.apply_state_changes(StateChanges())
         self.session.record_turn("Wait.", "Sal waves.", {}, before, recap="Sal waved\n from the door.")
         journal = handle_local_command("journal", self.state, CampaignStore(self.path))
-        self.assertEqual(journal, "Turn 2: Sal waved from the door.")
+        self.assertEqual(journal, "Journal\nTurn 2: Sal waved from the door.")
 
     def test_driver_sends_looks_once_across_saved_turns(self):
         self.commit(StateChanges(npcs=[NPCUpdate(id="sal", name="Sal", description="Ink-stained cuffs.")]))
